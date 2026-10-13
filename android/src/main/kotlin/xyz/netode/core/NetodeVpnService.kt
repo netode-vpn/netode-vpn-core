@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import org.json.JSONObject
 import xyz.netode.libbox.CommandServer
 import xyz.netode.libbox.CommandServerHandler
 import xyz.netode.libbox.Libbox
@@ -98,6 +99,7 @@ class NetodeVpnService : VpnService() {
                 return
             }
             CoreStatus.error = null
+            CoreStatus.nodeAddress = JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
             CoreStatus.phase = "CONNECTED"
         } catch (_: Exception) {
             closeEngine()
@@ -121,6 +123,7 @@ class NetodeVpnService : VpnService() {
         platform = null
         try { tun?.close() } catch (_: IOException) { }
         tun = null
+        CoreStatus.nodeAddress = null
     }
 
     private fun showNotification() {

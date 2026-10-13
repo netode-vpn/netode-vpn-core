@@ -17,12 +17,13 @@ import (
 const MaxProfileBytes = 4096
 
 type LabProfile struct {
-	Server     string `json:"server"`
-	Port       uint16 `json:"port"`
-	UUID       string `json:"uuid"`
-	ServerName string `json:"server_name"`
-	PublicKey  string `json:"public_key"`
-	ShortID    string `json:"short_id"`
+	Server     string  `json:"server"`
+	Port       uint16  `json:"port"`
+	UUID       string  `json:"uuid"`
+	ServerName string  `json:"server_name"`
+	PublicKey  string  `json:"public_key"`
+	ShortID    string  `json:"short_id"`
+	Flow       *string `json:"flow,omitempty"`
 }
 
 // ComposeLab accepts only a VLESS/Reality endpoint description. Arbitrary
@@ -38,7 +39,7 @@ func ComposeLab(raw []byte) (string, error) {
 	if err != nil || first != json.Delim('{') {
 		return "", errors.New("lab profile must be an object")
 	}
-	allowed := map[string]bool{"server": true, "port": true, "uuid": true, "server_name": true, "public_key": true, "short_id": true}
+	allowed := map[string]bool{"server": true, "port": true, "uuid": true, "server_name": true, "public_key": true, "short_id": true, "flow": true}
 	seen := make(map[string]bool)
 	for d.More() {
 		t, err := d.Token()
@@ -55,8 +56,13 @@ func ComposeLab(raw []byte) (string, error) {
 			return "", errors.New("nested lab profile value")
 		}
 	}
-	if _, err := d.Token(); err != nil || len(seen) != len(allowed) {
+	if _, err := d.Token(); err != nil {
 		return "", errors.New("missing lab profile members")
+	}
+	for _, name := range []string{"server", "port", "uuid", "server_name", "public_key", "short_id"} {
+		if !seen[name] {
+			return "", errors.New("missing lab profile members")
+		}
 	}
 	if _, err := d.Token(); err != io.EOF {
 		return "", errors.New("trailing lab profile data")
@@ -82,6 +88,13 @@ func ComposeLab(raw []byte) (string, error) {
 	if _, err := hex.DecodeString(p.ShortID); err != nil {
 		return "", errors.New("invalid Reality short ID")
 	}
+	flow := "xtls-rprx-vision"
+	if p.Flow != nil {
+		flow = *p.Flow
+	}
+	if flow != "" && flow != "xtls-rprx-vision" {
+		return "", errors.New("unsupported VLESS flow")
+	}
 	config := map[string]any{
 		"log": map[string]any{"disabled": true},
 		"inbounds": []any{map[string]any{
@@ -90,7 +103,7 @@ func ComposeLab(raw []byte) (string, error) {
 		}},
 		"outbounds": []any{map[string]any{
 			"type": "vless", "tag": "proxy", "server": p.Server, "server_port": p.Port,
-			"uuid": p.UUID, "flow": "xtls-rprx-vision",
+			"uuid": p.UUID, "flow": flow,
 			"tls": map[string]any{
 				"enabled": true, "server_name": p.ServerName,
 				"utls":    map[string]any{"enabled": true, "fingerprint": "chrome"},

@@ -42,6 +42,10 @@ func TestRejectProfileInjection(t *testing.T) {
 		strings.Replace(labJSON, `"port":443`, `"port":0`, 1),
 		strings.Replace(labJSON, `"port":443`, `"port":65536`, 1),
 		strings.Replace(labJSON, `"port":443`, `"port":443,"inbounds":[]`, 1),
+		strings.Replace(labJSON, `"port":443`, `"port":443,"flow":"unsupported"`, 1),
+		strings.Replace(labJSON, `"port":443`, `"port":443,"flow":null`, 1),
+		strings.Replace(labJSON, `"port":443`, `"port":443,"flow":1`, 1),
+		strings.Replace(labJSON, `"port":443`, `"port":443,"flow":"","flow":"xtls-rprx-vision"`, 1),
 		strings.Replace(labJSON, `"port":443`, `"port":null`, 1),
 		strings.Replace(labJSON, `"port":443`, `"port":{}`, 1),
 		strings.Replace(labJSON, `192.0.2.1`, `https://example.com`, 1),
@@ -68,4 +72,25 @@ func FuzzLabProfileNeverPanics(f *testing.F) {
 	f.Add([]byte(labJSON))
 	f.Add([]byte(`{}`))
 	f.Fuzz(func(t *testing.T, raw []byte) { _, _ = ComposeLab(raw) })
+}
+
+func TestFlowMatchesServerConfiguration(t *testing.T) {
+	for _, flow := range []string{"", "xtls-rprx-vision"} {
+		raw := strings.Replace(labJSON, `"port":443`, `"port":443,"flow":"`+flow+`"`, 1)
+		config, err := ComposeLab([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Outbounds []struct {
+				Flow string `json:"flow"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal([]byte(config), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		if len(parsed.Outbounds) != 1 || parsed.Outbounds[0].Flow != flow {
+			t.Fatal("server flow was overridden")
+		}
+	}
 }

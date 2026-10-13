@@ -12,6 +12,7 @@ import xyz.netode.libbox.Libbox
 internal object CoreStatus {
     @Volatile var phase: String = "STOPPED"
     @Volatile var error: String? = null
+    @Volatile var nodeAddress: String? = null
 }
 
 class ControlService : Service() {
@@ -27,6 +28,7 @@ class ControlService : Service() {
                         .put("v", 1).put("phase", CoreStatus.phase)
                         .put("engine_version", Netapi.version())
                         .put("error", CoreStatus.error ?: JSONObject.NULL)
+                        .put("node_address", CoreStatus.nodeAddress ?: JSONObject.NULL)
                         .toString().toByteArray(Charsets.UTF_8)
                     "stop" -> {
                         startService(Intent(this@ControlService, NetodeVpnService::class.java).setAction(NetodeVpnService.STOP))
