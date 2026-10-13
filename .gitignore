@@ -1,0 +1,6 @@
+*.aar
+*.jar
+coverage.out
+**/build/
+.gradle/
+.idea/

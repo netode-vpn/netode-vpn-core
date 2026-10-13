@@ -1,0 +1,14 @@
+plugins { id("com.android.library") }
+android {
+    namespace = "xyz.netode.core"
+    compileSdk = 36
+    defaultConfig { minSdk = 26 }
+    buildFeatures { aidl = true; buildConfig = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation(files("libs/netcore.aar"))
+}
