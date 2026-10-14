@@ -10,6 +10,10 @@ import (
 
 const maxJSONDepth = 24
 
+// DecodeStrict and ExactMembers are shared by signed neutral contracts.
+func DecodeStrict(raw []byte, dst any) error           { return decodeStrict(raw, dst) }
+func ExactMembers(raw []byte, members ...string) error { return exactMembers(raw, members...) }
+
 // decodeStrict rejects ambiguous JSON before decoding it into a typed value.
 // Go's default decoder accepts repeated members, case-insensitive struct names,
 // and replacement characters for invalid Unicode; those are unsafe in contracts.

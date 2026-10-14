@@ -11,4 +11,5 @@ android {
 }
 dependencies {
     implementation(files("libs/netcore.aar"))
+    implementation("androidx.datastore:datastore-core:1.2.1")
 }

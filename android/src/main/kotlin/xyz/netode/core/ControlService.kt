@@ -17,15 +17,20 @@ internal object CoreStatus {
     @Volatile var nodeAddress: String? = null
     @Volatile var diagnostics = ConcurrentHashMap<String, AtomicInteger>()
     @Volatile var activeService: NetodeVpnService? = null
+    @Volatile var savedProfileActive = false
+    @Volatile var savedStartPending = false
 }
 
 class ControlService : Service() {
+    override fun onCreate() { super.onCreate(); CoreRuntime.initialize(this) }
     private val binder = object : ICoreControl.Stub() {
         override fun call(request: ByteArray?): ByteArray {
             if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("Caller UID rejected")
-            if (request == null || request.size !in 1..4096) return response("INVALID_REQUEST")
+            if (request == null || request.size !in 1..384*1024) return response("INVALID_REQUEST")
             return try {
                 val input = JSONObject(String(request, Charsets.UTF_8))
+                if (input.optInt("v") == 2) return callV2(request)
+                if (request.size > 4096) return response("INVALID_REQUEST")
                 if (input.length() != 2 || input.getInt("v") != 1) return response("INVALID_REQUEST")
                 when (input.getString("op")) {
                     "status" -> JSONObject()
@@ -75,6 +80,51 @@ class ControlService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
+
+    private fun callV2(raw: ByteArray): ByteArray {
+        var id = "invalid"
+        return try {
+            val canonical = Netapi.validateCoreRequest(raw)
+            val request = JSONObject(String(canonical, Charsets.UTF_8)); canonical.fill(0)
+            id = request.getString("id")
+            val reply = JSONObject().put("v", 2).put("id", id).put("code", "OK")
+            when (request.getString("op")) {
+                "capabilities" -> reply.put("data", JSONObject().put("trust_configured", CoreRuntime.configured())
+                    .put("production_trust", false).put("profile_schema", 1)
+                    .put("outbound_only", false).put("always_on", false)
+                    .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile"))))
+                "status" -> reply.put("data", JSONObject().put("phase", CoreStatus.phase).put("error", CoreStatus.error ?: JSONObject.NULL))
+                "stop" -> { binder.call("{\"v\":1,\"op\":\"stop\"}".toByteArray()); reply.put("code", "ACCEPTED") }
+                "start" -> {
+                    if (android.net.VpnService.prepare(this) != null) reply.put("code", "CONSENT_REQUIRED")
+                    else {
+                        if (!CoreRuntime.configured()) error("TRUST_UNCONFIGURED")
+                        startForegroundService(Intent(this, NetodeVpnService::class.java).setAction(NetodeVpnService.START_SAVED)
+                            .putExtra(NetodeVpnService.ENDPOINT, request.getJSONObject("params").getString("endpoint_id")))
+                        reply.put("code", "ACCEPTED")
+                    }
+                }
+                else -> {
+                    val result = CoreRuntime.transaction(raw).getJSONObject("response")
+                    if (CoreStatus.savedProfileActive || CoreStatus.savedStartPending) {
+                        val op = request.getString("op")
+                        var stop = op == "clear_profile"
+                        if (op == "install_trust") {
+                            try {
+                                CoreRuntime.transaction(JSONObject().put("v", 2).put("id", "check-revocation")
+                                    .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray())
+                            } catch (_: Exception) { stop = true }
+                        }
+                        if (stop) binder.call("{\"v\":1,\"op\":\"stop\"}".toByteArray())
+                    }
+                    return result.toString().toByteArray()
+                }
+            }
+            reply.toString().toByteArray()
+        } catch (failure: Exception) {
+            JSONObject().put("v", 2).put("id", id).put("code", CoreRuntime.failureCode(failure)).toString().toByteArray()
+        }
+    }
 
     private fun response(code: String): ByteArray =
         JSONObject().put("v", 1).put("code", code).toString().toByteArray(Charsets.UTF_8)

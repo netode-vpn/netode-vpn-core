@@ -28,6 +28,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class NetodeVpnService : VpnService() {
     companion object {
         const val START_LAB = "xyz.netode.core.START_LAB"
+        const val START_SAVED = "xyz.netode.core.START_SAVED"
+        const val ENDPOINT = "endpoint_id"
         const val STOP = "xyz.netode.core.STOP"
         const val PROFILE = "lab_profile"
         const val TEST_DNS = "lab_node_dns"
@@ -46,6 +48,7 @@ class NetodeVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        CoreRuntime.initialize(this)
         synchronized(CoreStatus) { CoreStatus.activeService = this }
     }
 
@@ -54,9 +57,11 @@ class NetodeVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == START_LAB && BuildConfig.DEBUG) {
-            val profile = intent.getByteArrayExtra(PROFILE)
-            if (profile == null || profile.size !in 1..4096 || prepare(this) != null) {
+        if ((intent?.action == START_LAB && BuildConfig.DEBUG) || intent?.action == START_SAVED) {
+            val saved = intent.action == START_SAVED
+            val endpoint = if (saved) intent.getStringExtra(ENDPOINT) else null
+            val profile = if (saved) byteArrayOf() else intent.getByteArrayExtra(PROFILE)
+            if (profile == null || (!saved && profile.size !in 1..4096) || (saved && (endpoint.isNullOrEmpty() || endpoint.length > 64)) || prepare(this) != null) {
                 CoreStatus.error = "NO_PROFILE_OR_CONSENT"
                 stopSelf(startId)
                 return START_NOT_STICKY
@@ -66,12 +71,14 @@ class NetodeVpnService : VpnService() {
             val ticket = generation.incrementAndGet()
             CoreStatus.error = null
             CoreStatus.phase = "STARTING"
+            CoreStatus.savedStartPending = saved
             val nodeDns = intent.getBooleanExtra(TEST_DNS, false)
             val diagnostics = intent.getBooleanExtra(TEST_DIAGNOSTICS, false)
-            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics) }
+            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint) }
         } else {
             val ticket = generation.incrementAndGet()
             CoreStatus.phase = "STOPPING"
+            CoreStatus.savedStartPending = false
             worker.execute {
                 closeEngine()
                 main.post {
@@ -85,12 +92,12 @@ class NetodeVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean) {
+    private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean, savedEndpoint: String? = null) {
         if (generation.get() != ticket) { profile.fill(0); return }
         var stage = "COMPOSE"
         try {
             closeEngine()
-            var config = Netapi.composeLabProfile(profile)
+            var config = if (savedEndpoint != null) CoreRuntime.prepareStart(savedEndpoint).first else Netapi.composeLabProfile(profile)
             val counters = ConcurrentHashMap<String, AtomicInteger>()
             CoreStatus.diagnostics = counters
             if (BuildConfig.DEBUG && diagnostics) {
@@ -151,13 +158,16 @@ class NetodeVpnService : VpnService() {
             }
             CoreStatus.error = null
             CoreStatus.nodeAddress = JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
+            CoreStatus.savedProfileActive = savedEndpoint != null
+            CoreStatus.savedStartPending = false
             CoreStatus.phase = "CONNECTED"
         } catch (failure: Exception) {
             recordStartFailure(stage, failure, profile)
             closeEngine()
             if (generation.get() == ticket) {
+                CoreStatus.savedStartPending = false
                 CoreStatus.phase = "FAILED"
-                CoreStatus.error = "ENGINE_START_FAILED_$stage"
+                CoreStatus.error = if (savedEndpoint != null) "SAVED_START_FAILED_${CoreRuntime.failureCode(failure)}" else "ENGINE_START_FAILED_$stage"
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -196,7 +206,9 @@ class NetodeVpnService : VpnService() {
         try { tun?.close() } catch (_: IOException) { }
         tun = null
         synchronized(CoreStatus) {
-            if (CoreStatus.activeService == null || CoreStatus.activeService === this) CoreStatus.nodeAddress = null
+            if (CoreStatus.activeService == null || CoreStatus.activeService === this) {
+                CoreStatus.nodeAddress = null; CoreStatus.savedProfileActive = false
+            }
         }
     }
 
@@ -229,7 +241,9 @@ class NetodeVpnService : VpnService() {
     override fun onDestroy() {
         generation.incrementAndGet()
         synchronized(CoreStatus) {
-            if (CoreStatus.activeService === this) CoreStatus.activeService = null
+            if (CoreStatus.activeService === this) {
+                CoreStatus.activeService = null; CoreStatus.savedStartPending = false
+            }
         }
         worker.execute {
             closeEngine()

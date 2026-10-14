@@ -87,6 +87,11 @@ func (o Object) Checkpoint() Checkpoint {
 }
 
 func (o Object) ExpiresAt() time.Time { return time.Unix(o.meta.ExpiresAt, 0).UTC() }
+func (o Object) IssuedAt() time.Time  { return time.Unix(o.meta.IssuedAt, 0).UTC() }
+
+// PAE exposes the same exact framing for root/delegation domain-separated types.
+func PAE(kind string, payload []byte) []byte    { return preAuthEncoding(kind, payload) }
+func DecodeBase64(value string) ([]byte, error) { return decodeBase64(value) }
 
 // Verify checks a fresh object against one delegated Ed25519 authority and the
 // current session scope. now must come from the application's trusted clock.
