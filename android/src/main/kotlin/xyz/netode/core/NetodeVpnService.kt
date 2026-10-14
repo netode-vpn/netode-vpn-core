@@ -45,7 +45,7 @@ class NetodeVpnService : VpnService() {
     private val main = Handler(Looper.getMainLooper())
     private var engine: CommandServer? = null
     private var platform: AndroidPlatform? = null
-    internal var tun: ParcelFileDescriptor? = null
+    @Volatile internal var tun: ParcelFileDescriptor? = null
     internal var dnsServer = "1.1.1.1"
     private var retryAttempt = 0
     @Volatile private var recoveryAllowed = false
@@ -299,6 +299,7 @@ class NetodeVpnService : VpnService() {
     private fun requestStop() { startService(Intent(this, NetodeVpnService::class.java).setAction(STOP)) }
 
     override fun onRevoke() {
+        CoreFetch.cancelAll()
         cancelRecovery()
         onWorker { try { CoreRuntime.disableRecovery() } catch (_: Exception) {
             CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE"

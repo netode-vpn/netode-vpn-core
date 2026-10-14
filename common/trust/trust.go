@@ -5,6 +5,7 @@ package trust
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"netode.local/netcore/common/envelope"
@@ -38,14 +39,15 @@ type Role struct {
 	NotAfter    int64  `json:"not_after"`
 }
 type Delegation struct {
-	V           int      `json:"v"`
-	Type        string   `json:"type"`
-	Version     uint64   `json:"version"`
-	RootVersion uint64   `json:"root_version"`
-	IssuedAt    int64    `json:"issued_at"`
-	ExpiresAt   int64    `json:"expires_at"`
-	Roles       []Role   `json:"roles"`
-	Revoked     []string `json:"revoked"`
+	V                 int      `json:"v"`
+	Type              string   `json:"type"`
+	Version           uint64   `json:"version"`
+	RootVersion       uint64   `json:"root_version"`
+	IssuedAt          int64    `json:"issued_at"`
+	ExpiresAt         int64    `json:"expires_at"`
+	Roles             []Role   `json:"roles"`
+	Revoked           []string `json:"revoked"`
+	APIIdentityDigest string   `json:"api_identity_sha256,omitempty"`
 }
 type wire struct {
 	PayloadType string      `json:"payloadType"`
@@ -172,7 +174,21 @@ func Verify(raw []byte, root Root, now time.Time) (Delegation, [32]byte, error) 
 		return fail()
 	}
 	var d Delegation
-	if envelope.DecodeStrict(p, &d) != nil || envelope.ExactMembers(p, "v", "type", "version", "root_version", "issued_at", "expires_at", "roles", "revoked") != nil || d.V != 1 || d.Type != "delegation" || d.RootVersion != root.Version || d.Version == 0 || d.Version > envelope.MaxSequence || d.IssuedAt <= 0 || d.IssuedAt > now.Unix() || d.ExpiresAt <= now.Unix() || d.ExpiresAt > root.ExpiresAt || d.ExpiresAt <= d.IssuedAt || len(d.Roles) < 1 || len(d.Roles) > 8 || len(d.Revoked) > 64 {
+	members := []string{"v", "type", "version", "root_version", "issued_at", "expires_at", "roles", "revoked"}
+	var memberMap map[string]json.RawMessage
+	_ = json.Unmarshal(p, &memberMap)
+	if _, present := memberMap["api_identity_sha256"]; present {
+		members = append(members, "api_identity_sha256")
+		var value string
+		if json.Unmarshal(memberMap["api_identity_sha256"], &value) != nil {
+			return fail()
+		}
+		decoded, err := base64.RawURLEncoding.Strict().DecodeString(value)
+		if err != nil || len(decoded) != 32 {
+			return fail()
+		}
+	}
+	if envelope.DecodeStrict(p, &d) != nil || envelope.ExactMembers(p, members...) != nil || d.V != 1 || d.Type != "delegation" || d.RootVersion != root.Version || d.Version == 0 || d.Version > envelope.MaxSequence || d.IssuedAt <= 0 || d.IssuedAt > now.Unix() || d.ExpiresAt <= now.Unix() || d.ExpiresAt > root.ExpiresAt || d.ExpiresAt <= d.IssuedAt || len(d.Roles) < 1 || len(d.Roles) > 8 || len(d.Revoked) > 64 {
 		return fail()
 	}
 	var fields struct {

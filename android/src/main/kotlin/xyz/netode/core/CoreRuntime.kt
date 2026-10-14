@@ -28,6 +28,12 @@ internal object CoreRuntime {
         }
     } }
     fun configured() = BuildConfig.DEBUG
+    fun newFetch(request: ByteArray, platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.FetchSession = runBlocking { lock.withLock {
+        check(configured()) { "TRUST_UNCONFIGURED" }
+        val raw = store!!.read()
+        try { Netapi.newFetchSession(raw, request, debugRoot.toByteArray(), debugScope.toByteArray(), clock(), platform) }
+        finally { raw.fill(0) }
+    } }
     private fun clock(): ByteArray {
         val context = application ?: error("RUNTIME_UNAVAILABLE")
         val boot = Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
@@ -83,6 +89,7 @@ internal object CoreRuntime {
         val code = failure.message.orEmpty()
         return if (code in setOf("TRUST_UNCONFIGURED", "CLOCK_REQUIRES_SYNC", "NO_SAVED_PROFILE",
             "ROLLBACK_REJECTED", "PROFILE_TIME_INVALID", "TRUST_REJECTED", "SIGNATURE_REJECTED",
-            "SCOPE_REJECTED", "CACHE_INVALID", "INVALID_REQUEST", "RECOVERY_DISABLED")) code else "CORE_UNAVAILABLE"
+            "SCOPE_REJECTED", "CACHE_INVALID", "INVALID_REQUEST", "RECOVERY_DISABLED",
+            "FETCH_POLICY_REJECTED", "FETCH_TRUST_UNAVAILABLE", "FETCH_JOB_EXISTS", "FETCH_JOB_MISSING", "FETCH_BUSY", "RATE_LIMITED")) code else "CORE_UNAVAILABLE"
     }
 }

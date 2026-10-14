@@ -14,8 +14,11 @@ The Android module is a technical spike. Root/delegation threshold checks,
 sequential root rotation, a restricted neutral VLESS/Reality profile and atomic
 Keystore/DataStore storage are integrated in CoreApi v2. Android currently pins
 PUBLIC laboratory keys in DEBUG only; production trust/session scope is not
-configured and release refuses signed-profile installation. Outbound-only API,
-authenticated time bootstrap and full neutral routing remain pending. Debug signed
+configured and release refuses signed-profile installation/Fetch. Debug now supports
+read-only HTTPS via VLESS/Reality without TUN/listeners, bounded address/node failover,
+signed public bootstrap and root-threshold authorization of API TLS identities.
+Authenticated time bootstrap, production mobile auth/API ingress, rescue and full
+neutral routing remain pending. Debug signed
 profiles support sticky/always-on startup, bounded-rate network retries and local
 recovery intent in the encrypted state. Release always-on remains disabled until
 production trust/session scope is configured. System lockdown requires user settings

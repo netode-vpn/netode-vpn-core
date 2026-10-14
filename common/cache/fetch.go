@@ -1,0 +1,88 @@
+package cache
+
+import (
+	"encoding/json"
+	"netode.local/netcore/common/envelope"
+	"netode.local/netcore/common/fetch"
+	"netode.local/netcore/common/profile"
+	"netode.local/netcore/common/trust"
+)
+
+func cachedBootstrap(s State, roots map[uint64]trust.Root, n int64) (fetch.Manifest, error) {
+	saved := s.Bootstrap
+	if saved == nil || s.Delegation == nil {
+		return fetch.Manifest{}, ErrMissing
+	}
+	d, _, err := trustAt(saved.Trust, roots, saved.At)
+	if err != nil {
+		return fetch.Manifest{}, ErrState
+	}
+	o, err := verifyObject(saved.Raw, d, envelope.Scope{}, saved.At, envelope.Bootstrap)
+	if err != nil {
+		return fetch.Manifest{}, err
+	}
+	cp, _ := checkpoint(s, envelope.Bootstrap, envelope.Scope{})
+	if cp != o.Checkpoint() || saved.FreshAt != saved.At || saved.At <= 0 || saved.At > n {
+		return fetch.Manifest{}, ErrState
+	}
+	latest, _, err := trustAt(*s.Delegation, roots, s.Delegation.At)
+	if err != nil {
+		return fetch.Manifest{}, err
+	}
+	var wire struct {
+		Signatures []struct {
+			KeyID string `json:"keyid"`
+		} `json:"signatures"`
+	}
+	_ = json.Unmarshal(saved.Raw, &wire)
+	for _, id := range latest.Revoked {
+		if id == wire.Signatures[0].KeyID {
+			return fetch.Manifest{}, trust.ErrTrust
+		}
+	}
+	if n >= o.ExpiresAt().Unix() {
+		return fetch.Manifest{}, envelope.ErrTime
+	}
+	m, err := fetch.DecodeManifest(o)
+	if err != nil {
+		return m, err
+	}
+	digest, err := fetch.IdentityDigest(m)
+	if err != nil || latest.APIIdentityDigest == "" || digest != latest.APIIdentityDigest {
+		return m, trust.ErrTrust
+	}
+	return m, nil
+}
+
+// PrepareFetch is private worker input, never an IPC response. It does not arm TUN recovery.
+func PrepareFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sample) ([]profile.Endpoint, fetch.Manifest, error) {
+	s, roots, err := read(raw, pin)
+	if err != nil {
+		return nil, fetch.Manifest{}, err
+	}
+	n, err := now(s.Clock, sample)
+	if err != nil {
+		return nil, fetch.Manifest{}, err
+	}
+	b, err := cached(s, roots, scope, n)
+	if err != nil {
+		return nil, fetch.Manifest{}, err
+	}
+	m, err := cachedBootstrap(s, roots, n)
+	if err != nil {
+		return nil, m, err
+	}
+	nodes := append([]profile.Endpoint{}, b.Endpoints...)
+	if s.Recovery != nil {
+		for i, node := range nodes {
+			if node.ID == s.Recovery.EndpointID {
+				nodes[0], nodes[i] = nodes[i], nodes[0]
+				break
+			}
+		}
+	}
+	if len(nodes) > 3 {
+		nodes = nodes[:3]
+	}
+	return nodes, m, nil
+}

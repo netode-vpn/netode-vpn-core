@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"netode.local/netcore/common/envelope"
+	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
 	"time"
@@ -48,6 +49,7 @@ type State struct {
 	Profile     *SavedProfile         `json:"profile"`
 	Checkpoints []envelope.Checkpoint `json:"checkpoints"`
 	Recovery    *Recovery             `json:"recovery,omitempty"`
+	Bootstrap   *SavedProfile         `json:"bootstrap,omitempty"`
 }
 
 // Local intent, authenticated by the platform store; never supplied by a mirror.
@@ -85,14 +87,14 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	}
 	switch r.Op {
-	case "capabilities", "status", "stop", "profile_status", "clear_profile":
+	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile":
 		if string(r.Params) != "{}" {
 			var p map[string]json.RawMessage
 			if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
 				return r, ErrRequest
 			}
 		}
-	case "install_trust", "rotate_root", "install_profile":
+	case "install_trust", "rotate_root", "install_profile", "install_bootstrap":
 		if envelope.ExactMembers(r.Params, "envelope") != nil {
 			return r, ErrRequest
 		}
@@ -105,6 +107,22 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 		if envelope.DecodeStrict(r.Params, &p) != nil || len(p.ID) < 1 || len(p.ID) > 64 {
 			return r, ErrRequest
+		}
+	case "fetch":
+		if _, err := fetch.ParseParams(r.Params); err != nil {
+			return r, ErrRequest
+		}
+	case "fetch_status", "cancel_fetch":
+		var p struct {
+			JobID string `json:"job_id"`
+		}
+		if envelope.ExactMembers(r.Params, "job_id") != nil || envelope.DecodeStrict(r.Params, &p) != nil || len(p.JobID) < 1 || len(p.JobID) > 64 {
+			return r, ErrRequest
+		}
+		for _, c := range p.JobID {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+				return r, ErrRequest
+			}
 		}
 	default:
 		return r, ErrRequest
@@ -160,11 +178,11 @@ func read(raw []byte, pin trust.Root) (State, map[uint64]trust.Root, error) {
 		current = next
 	}
 	for i, cp := range s.Checkpoints {
-		if cp.Kind != envelope.Profile || cp.Epoch == 0 || cp.Sequence == 0 || cp.Epoch > envelope.MaxSequence || cp.Sequence > envelope.MaxSequence {
+		if (cp.Kind != envelope.Profile && cp.Kind != envelope.Bootstrap) || cp.Epoch == 0 || cp.Sequence == 0 || cp.Epoch > envelope.MaxSequence || cp.Sequence > envelope.MaxSequence {
 			return s, nil, ErrState
 		}
 		for j := 0; j < i; j++ {
-			if s.Checkpoints[j].Scope == cp.Scope {
+			if s.Checkpoints[j].Scope == cp.Scope && s.Checkpoints[j].Kind == cp.Kind {
 				return s, nil, ErrState
 			}
 		}
@@ -201,28 +219,31 @@ func trustAt(record Accepted, roots map[uint64]trust.Root, at int64) (trust.Dele
 	return trust.Verify(record.Raw, r, time.Unix(at, 0))
 }
 func verifyProfile(raw []byte, d trust.Delegation, scope envelope.Scope, at int64) (envelope.Object, profile.Bundle, error) {
-	var w struct {
-		Signatures []struct {
-			KeyID string `json:"keyid"`
-		} `json:"signatures"`
-	}
-	if json.Unmarshal(raw, &w) != nil || len(w.Signatures) != 1 {
-		return envelope.Object{}, profile.Bundle{}, envelope.ErrFormat
-	}
-	a, e := d.Authority(w.Signatures[0].KeyID, envelope.Profile)
-	if e != nil {
-		return envelope.Object{}, profile.Bundle{}, e
-	}
-	o, e := envelope.Verify(raw, a, scope, time.Unix(at, 0))
+	o, e := verifyObject(raw, d, scope, at, envelope.Profile)
 	if e != nil {
 		return o, profile.Bundle{}, e
 	}
 	b, e := profile.DecodeBundle(o)
 	return o, b, e
 }
-func checkpoint(s State, scope envelope.Scope) (envelope.Checkpoint, int) {
+func verifyObject(raw []byte, d trust.Delegation, scope envelope.Scope, at int64, kind string) (envelope.Object, error) {
+	var w struct {
+		Signatures []struct {
+			KeyID string `json:"keyid"`
+		} `json:"signatures"`
+	}
+	if json.Unmarshal(raw, &w) != nil || len(w.Signatures) != 1 {
+		return envelope.Object{}, envelope.ErrFormat
+	}
+	a, e := d.Authority(w.Signatures[0].KeyID, kind)
+	if e != nil {
+		return envelope.Object{}, e
+	}
+	return envelope.Verify(raw, a, scope, time.Unix(at, 0))
+}
+func checkpoint(s State, kind string, scope envelope.Scope) (envelope.Checkpoint, int) {
 	for i, c := range s.Checkpoints {
-		if c.Scope == scope {
+		if c.Scope == scope && c.Kind == kind {
 			return c, i
 		}
 	}
@@ -241,7 +262,7 @@ func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64)
 	if e != nil {
 		return b, e
 	}
-	cp, _ := checkpoint(s, scope)
+	cp, _ := checkpoint(s, envelope.Profile, scope)
 	if cp != o.Checkpoint() || saved.FreshAt != saved.At || saved.At <= 0 || saved.At > n {
 		return b, ErrState
 	}
@@ -349,7 +370,7 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		if err != nil {
 			return Result{}, err
 		}
-		cp, index := checkpoint(s, scope)
+		cp, index := checkpoint(s, envelope.Profile, scope)
 		changed, err := o.Compare(cp)
 		if err != nil {
 			return Result{}, err
@@ -411,6 +432,62 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		s.Profile = nil
 		s.Recovery = nil
 		mutated = true
+	case "install_bootstrap":
+		if s.Delegation == nil {
+			return Result{}, trust.ErrTrust
+		}
+		d, _, err := trustAt(*s.Delegation, roots, n)
+		if err != nil || d.RootVersion != current.Version {
+			return Result{}, trust.ErrTrust
+		}
+		o, err := verifyObject(input.Envelope, d, envelope.Scope{}, n, envelope.Bootstrap)
+		if err != nil {
+			return Result{}, err
+		}
+		manifest, err := fetch.DecodeManifest(o)
+		if err != nil {
+			return Result{}, err
+		}
+		digest, err := fetch.IdentityDigest(manifest)
+		if err != nil || d.APIIdentityDigest == "" || digest != d.APIIdentityDigest {
+			return Result{}, trust.ErrTrust
+		}
+		cp, index := checkpoint(s, envelope.Bootstrap, envelope.Scope{})
+		changed, err := o.Compare(cp)
+		if err != nil {
+			return Result{}, err
+		}
+		if !changed {
+			if s.Bootstrap == nil || s.Bootstrap.FreshAt != s.Bootstrap.At {
+				return Result{}, ErrState
+			}
+			old, err := cachedBootstrap(s, roots, n)
+			if err != nil || len(old.Edges) == 0 {
+				return Result{}, ErrState
+			}
+			result.Response.Code = "UNCHANGED"
+			break
+		}
+		if index < 0 {
+			if len(s.Checkpoints) >= 32 {
+				return Result{}, ErrState
+			}
+			s.Checkpoints = append(s.Checkpoints, o.Checkpoint())
+		} else {
+			s.Checkpoints[index] = o.Checkpoint()
+		}
+		s.Bootstrap = &SavedProfile{Accepted{input.Envelope, n}, *s.Delegation, n}
+		mutated = true
+	case "bootstrap_status":
+		m, err := cachedBootstrap(s, roots, n)
+		if err != nil {
+			return Result{}, err
+		}
+		ids := []string{}
+		for _, edge := range m.Edges {
+			ids = append(ids, edge.ID)
+		}
+		result.Response.Data = map[string]any{"edge_ids": ids, "fresh_at": s.Bootstrap.FreshAt}
 	default:
 		return Result{}, ErrRequest
 	}
@@ -442,6 +519,8 @@ func Code(err error) string {
 		return "SCOPE_REJECTED"
 	case errors.Is(err, ErrState):
 		return "CACHE_INVALID"
+	case errors.Is(err, fetch.ErrPolicy):
+		return "FETCH_POLICY_REJECTED"
 	default:
 		return "INVALID_REQUEST"
 	}

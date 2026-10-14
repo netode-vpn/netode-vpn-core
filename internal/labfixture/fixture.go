@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"netode.local/netcore/common/envelope"
+	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
 	"time"
@@ -34,11 +35,31 @@ func Sign(kind string, payload any, ids []string, keys []ed25519.PrivateKey) []b
 	return raw
 }
 func Delegation(now time.Time, version uint64, revoked []string) []byte {
+	return DelegationWithAPI(now, version, revoked, "")
+}
+func DelegationWithAPI(now time.Time, version uint64, revoked []string, digest string) []byte {
+	if revoked == nil {
+		revoked = []string{}
+	}
 	roles := []trust.Role{{KeyID: "lab-profile", Kind: "profile", Epoch: 1, MaxSequence: 1000, PublicKey: base64.RawURLEncoding.EncodeToString(Key(53).Public().(ed25519.PublicKey)), NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 89*86400}}
-	if len(revoked) > 0 {
+	profileRevoked := false
+	for _, id := range revoked {
+		if id == "lab-profile" {
+			profileRevoked = true
+		}
+	}
+	if profileRevoked {
 		roles = []trust.Role{{KeyID: "lab-next", Kind: "profile", Epoch: 2, MaxSequence: 1000, PublicKey: base64.RawURLEncoding.EncodeToString(Key(54).Public().(ed25519.PublicKey)), NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 89*86400}}
 	}
-	d := trust.Delegation{V: 1, Type: "delegation", Version: version, RootVersion: 1, IssuedAt: now.Unix() - 60, ExpiresAt: now.Unix() + 89*86400, Roles: roles, Revoked: revoked}
+	roles = append(roles, trust.Role{KeyID: "lab-bootstrap", Kind: "bootstrap", Epoch: 1, MaxSequence: 1000, PublicKey: base64.RawURLEncoding.EncodeToString(Key(55).Public().(ed25519.PublicKey)), NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 89*86400})
+	for _, id := range revoked {
+		if id == "lab-bootstrap" {
+			roles[len(roles)-1].KeyID = "lab-bootstrap-next"
+			roles[len(roles)-1].Epoch = 2
+			roles[len(roles)-1].PublicKey = base64.RawURLEncoding.EncodeToString(Key(56).Public().(ed25519.PublicKey))
+		}
+	}
+	d := trust.Delegation{V: 1, Type: "delegation", Version: version, RootVersion: 1, IssuedAt: now.Unix() - 60, ExpiresAt: now.Unix() + 89*86400, Roles: roles, Revoked: revoked, APIIdentityDigest: digest}
 	return Sign(trust.DelegationType, d, []string{"lab-root-a", "lab-root-b"}, []ed25519.PrivateKey{Key(50), Key(51)})
 }
 func Bundle(now time.Time, p profile.LabProfile) profile.Bundle {
@@ -51,6 +72,10 @@ func Bundle(now time.Time, p profile.LabProfile) profile.Bundle {
 func Profile(now time.Time, seq uint64, b profile.Bundle, scope envelope.Scope) []byte {
 	meta := map[string]any{"v": 1, "type": "profile", "kid": "lab-profile", "alg": "Ed25519", "epoch": 1, "seq": seq, "issued_at": now.Unix() - 30, "expires_at": now.Unix() + 1200, "scope": scope, "data": b}
 	return Sign("application/vnd.netode.profile.v1+json", meta, []string{"lab-profile"}, []ed25519.PrivateKey{Key(53)})
+}
+func Bootstrap(now time.Time, seq uint64, m fetch.Manifest) []byte {
+	meta := map[string]any{"v": 1, "type": "bootstrap", "kid": "lab-bootstrap", "alg": "Ed25519", "epoch": 1, "seq": seq, "issued_at": now.Unix() - 30, "expires_at": now.Unix() + 86400, "scope": envelope.Scope{}, "data": m}
+	return Sign("application/vnd.netode.bootstrap.v1+json", meta, []string{"lab-bootstrap"}, []ed25519.PrivateKey{Key(55)})
 }
 func Request(id, op string, params any) []byte {
 	raw, _ := json.Marshal(map[string]any{"v": 2, "id": id, "op": op, "params": params})
