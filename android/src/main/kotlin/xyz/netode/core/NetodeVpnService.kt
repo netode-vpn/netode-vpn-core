@@ -8,6 +8,8 @@ import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.Handler
+import android.os.Looper
 import org.json.JSONObject
 import xyz.netode.libbox.CommandServer
 import xyz.netode.libbox.CommandServerHandler
@@ -20,21 +22,32 @@ import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class NetodeVpnService : VpnService() {
     companion object {
         const val START_LAB = "xyz.netode.core.START_LAB"
         const val STOP = "xyz.netode.core.STOP"
         const val PROFILE = "lab_profile"
+        const val TEST_DNS = "lab_node_dns"
+        const val TEST_DIAGNOSTICS = "lab_diagnostics"
         private const val CHANNEL = "connection"
         private const val NOTIFICATION_ID = 1
     }
 
     private val worker = Executors.newSingleThreadExecutor()
     private val generation = AtomicLong()
+    private val main = Handler(Looper.getMainLooper())
     private var engine: CommandServer? = null
     private var platform: AndroidPlatform? = null
     internal var tun: ParcelFileDescriptor? = null
+    internal var dnsServer = "1.1.1.1"
+
+    override fun onCreate() {
+        super.onCreate()
+        synchronized(CoreStatus) { CoreStatus.activeService = this }
+    }
 
     internal fun onWorker(block: () -> Unit) {
         try { worker.execute(block) } catch (_: RejectedExecutionException) { }
@@ -53,26 +66,37 @@ class NetodeVpnService : VpnService() {
             val ticket = generation.incrementAndGet()
             CoreStatus.error = null
             CoreStatus.phase = "STARTING"
-            worker.execute { startEngine(profile, ticket) }
+            val nodeDns = intent.getBooleanExtra(TEST_DNS, false)
+            val diagnostics = intent.getBooleanExtra(TEST_DIAGNOSTICS, false)
+            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics) }
         } else {
-            generation.incrementAndGet()
+            val ticket = generation.incrementAndGet()
             CoreStatus.phase = "STOPPING"
             worker.execute {
                 closeEngine()
-                CoreStatus.phase = "STOPPED"
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf(startId)
+                main.post {
+                    if (generation.get() == ticket) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelfResult(startId)
+                    }
+                }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startEngine(profile: ByteArray, ticket: Long) {
+    private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean) {
         if (generation.get() != ticket) { profile.fill(0); return }
         var stage = "COMPOSE"
         try {
             closeEngine()
-            val config = Netapi.composeLabProfile(profile)
+            var config = Netapi.composeLabProfile(profile)
+            val counters = ConcurrentHashMap<String, AtomicInteger>()
+            CoreStatus.diagnostics = counters
+            if (BuildConfig.DEBUG && diagnostics) {
+                config = JSONObject(config).put("log", JSONObject().put("level", "error")).toString()
+            }
+            dnsServer = if (nodeDns) JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server") else "1.1.1.1"
             val base = filesDir.resolve("core").apply { mkdirs() }
             val working = base.resolve("work").apply { mkdirs() }
             val setup = SetupOptions().apply {
@@ -80,7 +104,7 @@ class NetodeVpnService : VpnService() {
                 workingPath = working.absolutePath
                 tempPath = cacheDir.absolutePath
                 commandServerListenPort = 0
-                debug = false
+                debug = BuildConfig.DEBUG && diagnostics
                 logMaxLines = 0
             }
             stage = "SETUP"
@@ -89,12 +113,32 @@ class NetodeVpnService : VpnService() {
             Libbox.checkConfig(config)
             val p = AndroidPlatform(this)
             platform = p
+            stage = "PREPARE_NETWORK"
+            p.prepareNetwork { generation.get() != ticket }
+            if (generation.get() != ticket) { closeEngine(); return }
             val handler = object : CommandServerHandler {
                 override fun serviceStop() { requestStop() }
                 override fun serviceReload() { throw IOException("Reload unavailable in lab") }
                 override fun getSystemProxyStatus(): SystemProxyStatus = SystemProxyStatus()
                 override fun setSystemProxyEnabled(enabled: Boolean) { throw IOException("System proxy is forbidden") }
-                override fun writeDebugMessage(message: String?) { }
+                override fun writeDebugMessage(message: String?) {
+                    if (!BuildConfig.DEBUG || !diagnostics) return
+                    val text = message.orEmpty().lowercase()
+                    val code = when {
+                        "protect" in text -> "SOCKET_PROTECTION"
+                        "network interface" in text || "updated interface" in text -> "INTERFACE"
+                        "network is unreachable" in text || "network unreachable" in text || "no route" in text -> "NO_ROUTE"
+                        "reality" in text -> "REALITY"
+                        "tls" in text || "handshake" in text -> "TLS"
+                        "timeout" in text || "timed out" in text -> "TIMEOUT"
+                        "refused" in text -> "REFUSED"
+                        "context canceled" in text -> "CANCELLED"
+                        "closed" in text -> "CLOSED"
+                        "permission" in text -> "PERMISSION"
+                        else -> "OTHER"
+                    }
+                    counters.computeIfAbsent(code) { AtomicInteger() }.incrementAndGet()
+                }
             }
             stage = "CREATE_ENGINE"
             engine = Libbox.newCommandServer(handler, p)
@@ -151,7 +195,9 @@ class NetodeVpnService : VpnService() {
         platform = null
         try { tun?.close() } catch (_: IOException) { }
         tun = null
-        CoreStatus.nodeAddress = null
+        synchronized(CoreStatus) {
+            if (CoreStatus.activeService == null || CoreStatus.activeService === this) CoreStatus.nodeAddress = null
+        }
     }
 
     private fun showNotification() {
@@ -169,13 +215,28 @@ class NetodeVpnService : VpnService() {
     private fun requestStop() { startService(Intent(this, NetodeVpnService::class.java).setAction(STOP)) }
 
     override fun onRevoke() {
+        if (BuildConfig.DEBUG) {
+            try {
+                val target = filesDir.resolve("lab/revoke-event.json")
+                target.parentFile!!.mkdirs()
+                target.writeText("{\"event\":\"SYSTEM_ON_REVOKE\"}", Charsets.UTF_8)
+            } catch (_: Exception) { }
+        }
         requestStop()
         super.onRevoke()
     }
 
     override fun onDestroy() {
         generation.incrementAndGet()
-        worker.execute { closeEngine(); if (CoreStatus.phase != "FAILED") CoreStatus.phase = "STOPPED" }
+        synchronized(CoreStatus) {
+            if (CoreStatus.activeService === this) CoreStatus.activeService = null
+        }
+        worker.execute {
+            closeEngine()
+            synchronized(CoreStatus) {
+                if (CoreStatus.activeService == null && CoreStatus.phase != "FAILED") CoreStatus.phase = "STOPPED"
+            }
+        }
         worker.shutdown()
         super.onDestroy()
     }

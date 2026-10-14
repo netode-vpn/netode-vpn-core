@@ -8,11 +8,15 @@ import android.os.Process
 import org.json.JSONObject
 import xyz.netode.netapi.Netapi
 import xyz.netode.libbox.Libbox
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 internal object CoreStatus {
     @Volatile var phase: String = "STOPPED"
     @Volatile var error: String? = null
     @Volatile var nodeAddress: String? = null
+    @Volatile var diagnostics = ConcurrentHashMap<String, AtomicInteger>()
+    @Volatile var activeService: NetodeVpnService? = null
 }
 
 class ControlService : Service() {
@@ -31,7 +35,13 @@ class ControlService : Service() {
                         .put("node_address", CoreStatus.nodeAddress ?: JSONObject.NULL)
                         .toString().toByteArray(Charsets.UTF_8)
                     "stop" -> {
-                        startService(Intent(this@ControlService, NetodeVpnService::class.java).setAction(NetodeVpnService.STOP))
+                        if (CoreStatus.activeService != null) {
+                            startService(Intent(this@ControlService, NetodeVpnService::class.java).setAction(NetodeVpnService.STOP))
+                        } else synchronized(CoreStatus) {
+                            if (CoreStatus.activeService == null && CoreStatus.phase == "FAILED") {
+                                CoreStatus.error = null; CoreStatus.nodeAddress = null; CoreStatus.phase = "STOPPED"
+                            }
+                        }
                         response("ACCEPTED")
                     }
                     "self_test" -> {
@@ -44,6 +54,19 @@ class ControlService : Service() {
                         catch (_: Exception) { rejected = true }
                         check(rejected)
                         response("SELF_TEST_PASSED")
+                    }
+                    "lab_snapshot_check" -> {
+                        if (!BuildConfig.DEBUG) return response("UNSUPPORTED_OPERATION")
+                        Netapi.checkSocketSnapshot()
+                        response("SNAPSHOT_CHECK_PASSED")
+                    }
+                    "lab_snapshot" -> {
+                        if (!BuildConfig.DEBUG) return response("UNSUPPORTED_OPERATION")
+                        JSONObject(Netapi.socketSnapshot()).put("phase", CoreStatus.phase)
+                            .put("error", CoreStatus.error ?: JSONObject.NULL)
+                            .put("pid", Process.myPid()).put("uid", Process.myUid())
+                            .put("error_counts", JSONObject(CoreStatus.diagnostics.mapValues { it.value.get() }))
+                            .toString().toByteArray(Charsets.UTF_8)
                     }
                     else -> response("UNSUPPORTED_OPERATION")
                 }
