@@ -24,3 +24,11 @@ recovery intent in the encrypted state. Release always-on remains disabled until
 production trust/session scope is configured. System lockdown requires user settings
 and separate device acceptance; sticky restart alone does not prevent direct traffic.
 No production user credentials are included.
+
+DEBUG now has a private Android P-256 Keystore identity, an encrypted durable
+login/refresh journal and one session actor in :vpn. Typed mobile requests use
+DPoP on each attempt through the same root-authorized, node-only TLS transport.
+Saved-profile scope is reverified from the accepted cache; first installation
+still requires the authenticated session scope. The mobile laboratory issuer is
+not production authorization. Android journal/device-proof tests and host HTTPS
+API tests are separate; live phone-to-server authentication remains pending.

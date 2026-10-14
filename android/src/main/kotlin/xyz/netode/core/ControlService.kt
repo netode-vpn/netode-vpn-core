@@ -22,7 +22,7 @@ internal object CoreStatus {
 }
 
 class ControlService : Service() {
-    override fun onCreate() { super.onCreate(); CoreRuntime.initialize(this) }
+    override fun onCreate() { super.onCreate(); CoreRuntime.initialize(this);CoreSession.restore(this) }
     private val binder = object : ICoreControl.Stub() {
         override fun call(request: ByteArray?): ByteArray {
             if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("Caller UID rejected")
@@ -84,7 +84,7 @@ class ControlService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
-    override fun onDestroy() { CoreFetch.cancelAll(); super.onDestroy() }
+    override fun onDestroy() { CoreFetch.cancelAll(); CoreSession.cancelAll(); super.onDestroy() }
 
     private fun callV2(raw: ByteArray): ByteArray {
         var id = "invalid"
@@ -97,7 +97,8 @@ class ControlService : Service() {
                 "capabilities" -> reply.put("data", JSONObject().put("trust_configured", CoreRuntime.configured())
                     .put("production_trust", false).put("profile_schema", 1)
                     .put("outbound_only", CoreRuntime.configured()).put("always_on", CoreRuntime.configured())
-                    .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile", "install_bootstrap", "bootstrap_status", "fetch", "fetch_status", "cancel_fetch"))))
+                    .put("mobile_sessions",BuildConfig.DEBUG)
+                    .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile", "install_bootstrap", "bootstrap_status", "fetch", "fetch_status", "cancel_fetch", "session_status", "session_login", "session_refresh", "session_retry", "session_profile", "session_job_status", "cancel_session"))))
                 "status" -> reply.put("data", (CoreStatus.activeService?.protectionStatus() ?: JSONObject()
                     .put("always_on_enabled", false).put("lockdown_enabled", false).put("system_protection_known", false))
                     .put("phase", CoreStatus.phase).put("error", CoreStatus.error ?: JSONObject.NULL))
@@ -105,6 +106,13 @@ class ControlService : Service() {
                 "fetch" -> reply.put("code", "ACCEPTED").put("data", CoreFetch.start(this, request))
                 "fetch_status" -> reply.put("data", CoreFetch.status(request.getJSONObject("params").getString("job_id")))
                 "cancel_fetch" -> reply.put("code", CoreFetch.cancel(request.getJSONObject("params").getString("job_id")))
+                "session_status" -> reply.put("data",CoreSession.summary())
+                "session_self_test" -> { check(BuildConfig.DEBUG);reply.put("data",JSONObject().put("passed",SessionChecks.run(this))) }
+                "session_restart_prepare", "session_restart_verify" -> reply.put("data",SessionRestartCheck.run(this,
+                    request.getJSONObject("params").getString("checkpoint"),request.getString("op")=="session_restart_prepare"))
+                "session_job_status" -> reply.put("data",CoreSession.status(request.getJSONObject("params").getString("job_id")))
+                "cancel_session" -> reply.put("code",CoreSession.cancel(request.getJSONObject("params").getString("job_id")))
+                "session_login", "session_refresh", "session_retry", "session_profile" -> reply.put("code","ACCEPTED").put("data",CoreSession.start(this,request))
                 "start" -> {
                     if (android.net.VpnService.prepare(this) != null) reply.put("code", "CONSENT_REQUIRED")
                     else {
@@ -116,7 +124,13 @@ class ControlService : Service() {
                 }
                 else -> {
                     if (request.getString("op") == "clear_profile") CoreFetch.cancelAll()
-                    val result = CoreRuntime.transaction(raw).getJSONObject("response")
+                    val op=request.getString("op")
+                    val action={CoreRuntime.transaction(raw).getJSONObject("response")}
+                    val result=when(op) {
+                        "install_trust", "rotate_root", "install_bootstrap" -> CoreSession.trustMutation(action)
+                        "clear_profile" -> CoreSession.clearProfile(action)
+                        else -> action()
+                    }
                     if (result.getString("code") == "OK" && request.getString("op") in setOf("install_trust", "rotate_root", "install_bootstrap")) CoreFetch.cancelAll()
                     if (CoreStatus.savedProfileActive || CoreStatus.savedStartPending) {
                         val op = request.getString("op")

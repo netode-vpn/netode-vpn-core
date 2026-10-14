@@ -32,10 +32,12 @@ internal class StateBytes(raw: ByteArray) {
 
 /** Instantiate once in :vpn. Never replace corruption with an empty checkpoint. */
 internal class CoreSecureStore(context: Context, internal val file: File,
-    private val alias: String = "netode-core-state-v1") {
+    private val alias: String = "netode-core-state-v1",
+    domainLabel: String = "netode-core-state",
+    private val tag: (ByteArray) -> ByteArray = { Netapi.cacheScopeTag(it) }) {
     companion object { private const val MAX = 2 * 1024 * 1024 }
     private val job = SupervisorJob()
-    private val domain = "${context.packageName}|netode-core-state|v1".toByteArray(Charsets.UTF_8)
+    private val domain = "${context.packageName}|$domainLabel|v1".toByteArray(Charsets.UTF_8)
     private val serializer = object : Serializer<StateBytes> {
         override val defaultValue = StateBytes(byteArrayOf())
         override suspend fun readFrom(input: InputStream): StateBytes {
@@ -48,7 +50,7 @@ internal class CoreSecureStore(context: Context, internal val file: File,
                 cipher.updateAAD(domain); cipher.updateAAD(raw.copyOfRange(0, 36))
                 val plain = cipher.doFinal(raw.copyOfRange(48, raw.size))
                 try {
-                    require(plain.size <= MAX && MessageDigest.isEqual(raw.copyOfRange(4, 36), Netapi.cacheScopeTag(plain)))
+                    require(plain.size <= MAX && MessageDigest.isEqual(raw.copyOfRange(4, 36), tag(plain)))
                     return StateBytes(plain)
                 } finally { plain.fill(0) }
             } catch (failure: CorruptionException) { throw failure }
@@ -58,7 +60,8 @@ internal class CoreSecureStore(context: Context, internal val file: File,
             val plain = t.bytes()
             try {
                 require(plain.size in 1..MAX)
-                val header = byteArrayOf(78, 68, 83, 49) + Netapi.cacheScopeTag(plain)
+                val scope = tag(plain); require(scope.size == 32)
+                val header = byteArrayOf(78, 68, 83, 49) + scope
                 val cipher = Cipher.getInstance("AES/GCM/NoPadding")
                 cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
                 require(cipher.iv.size == 12)

@@ -87,7 +87,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	}
 	switch r.Op {
-	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile":
+	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_self_test":
 		if string(r.Params) != "{}" {
 			var p map[string]json.RawMessage
 			if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
@@ -112,7 +112,31 @@ func ParseRequest(raw []byte) (Request, error) {
 		if _, err := fetch.ParseParams(r.Params); err != nil {
 			return r, ErrRequest
 		}
-	case "fetch_status", "cancel_fetch":
+	case "session_login":
+		var p struct {
+			Grant        string `json:"grant"`
+			Subscription string `json:"subscription_id"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "grant", "subscription_id") != nil || len(p.Grant) != 43 || len(p.Subscription) < 1 || len(p.Subscription) > 64 {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "lab_login", Grant: p.Grant, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
+		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_restart_prepare", "session_restart_verify":
+		var p struct {
+			Checkpoint string `json:"checkpoint"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "checkpoint") != nil || len(p.Checkpoint) != 32 {
+			return r, ErrRequest
+		}
+		for _, c := range p.Checkpoint {
+			if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9') {
+				return r, ErrRequest
+			}
+		}
+	case "fetch_status", "cancel_fetch", "session_job_status", "cancel_session":
 		var p struct {
 			JobID string `json:"job_id"`
 		}
@@ -366,7 +390,7 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		if err != nil || d.RootVersion != current.Version {
 			return Result{}, trust.ErrTrust
 		}
-		o, _, err := verifyProfile(input.Envelope, d, scope, n)
+		o, bundle, err := verifyProfile(input.Envelope, d, scope, n)
 		if err != nil {
 			return Result{}, err
 		}
@@ -399,6 +423,18 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 			s.Checkpoints[index] = o.Checkpoint()
 		}
 		s.Profile = &SavedProfile{Accepted{input.Envelope, n}, *s.Delegation, n}
+		if s.Recovery != nil {
+			present := false
+			for _, endpoint := range bundle.Endpoints {
+				if endpoint.ID == s.Recovery.EndpointID {
+					present = true
+					break
+				}
+			}
+			if !present {
+				s.Recovery.EndpointID = bundle.Endpoints[0].ID
+			}
+		}
 		mutated = true
 	case "start", "profile_status":
 		b, err := cached(s, roots, scope, n)

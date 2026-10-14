@@ -31,7 +31,7 @@ internal object CoreRuntime {
     fun newFetch(request: ByteArray, platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.FetchSession = runBlocking { lock.withLock {
         check(configured()) { "TRUST_UNCONFIGURED" }
         val raw = store!!.read()
-        try { Netapi.newFetchSession(raw, request, debugRoot.toByteArray(), debugScope.toByteArray(), clock(), platform) }
+        try { Netapi.newFetchSession(raw, request, debugRoot.toByteArray(), scope(raw), clock(), platform) }
         finally { raw.fill(0) }
     } }
     private fun clock(): ByteArray {
@@ -41,9 +41,34 @@ internal object CoreRuntime {
         return JSONObject().put("wall", System.currentTimeMillis() / 1000)
             .put("elapsed", SystemClock.elapsedRealtime()).put("boot", boot).toString().toByteArray()
     }
-    private fun transition(old: ByteArray, request: ByteArray): JSONObject {
+    private fun scope(raw: ByteArray): ByteArray = Netapi.storedProfileScope(raw,debugRoot.toByteArray())
+        ?.takeIf { it.isNotEmpty() } ?: debugScope.toByteArray()
+    fun currentTime(): Long = runBlocking { lock.withLock {
+        val raw=store!!.read()
+        try { Netapi.coreTime(raw,debugRoot.toByteArray(),clock()) } finally { raw.fill(0) }
+    } }
+    fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
+        check(configured()) { "TRUST_UNCONFIGURED" };val raw=store!!.read()
+        try { Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform) } finally { raw.fill(0) }
+    } }
+    fun installSessionProfile(body: ByteArray, expected: ByteArray): String=runBlocking { lock.withLock {
+        val request=JSONObject().put("v",2).put("id","session-profile").put("op","install_profile")
+            .put("params",JSONObject().put("envelope",JSONObject(String(body,Charsets.UTF_8)))).toString().toByteArray()
+        var code=""
+        store!!.update { old ->
+            val before=scope(old)
+            val prior=JSONObject(String(before,Charsets.UTF_8));val next=JSONObject(String(expected,Charsets.UTF_8))
+            val changed=listOf("account_scope","device_key_thumbprint","profile_variant").any { prior.getString(it)!=next.getString(it) }
+            if(changed && CoreStatus.phase !in setOf("STOPPED","FAILED")) error("SESSION_PROFILE_SWITCH_REQUIRES_STOP")
+            val result=transition(old,request,expected)
+            code=result.getJSONObject("response").getString("code")
+            result.getJSONObject("state").toString().toByteArray()
+        }.fill(0)
+        code
+    } }
+    private fun transition(old: ByteArray, request: ByteArray, expected: ByteArray=scope(old)): JSONObject {
         check(configured()) { "TRUST_UNCONFIGURED" }
-        val raw = Netapi.coreTransaction(old, request, debugRoot.toByteArray(), debugScope.toByteArray(), clock())
+        val raw = Netapi.coreTransaction(old, request, debugRoot.toByteArray(), expected, clock())
         try { return JSONObject(String(raw, Charsets.UTF_8)) } finally { raw.fill(0) }
     }
     fun transaction(request: ByteArray, cancelled: () -> Boolean = { false }): JSONObject = runBlocking { lock.withLock {
@@ -90,6 +115,9 @@ internal object CoreRuntime {
         return if (code in setOf("TRUST_UNCONFIGURED", "CLOCK_REQUIRES_SYNC", "NO_SAVED_PROFILE",
             "ROLLBACK_REJECTED", "PROFILE_TIME_INVALID", "TRUST_REJECTED", "SIGNATURE_REJECTED",
             "SCOPE_REJECTED", "CACHE_INVALID", "INVALID_REQUEST", "RECOVERY_DISABLED",
-            "FETCH_POLICY_REJECTED", "FETCH_TRUST_UNAVAILABLE", "FETCH_JOB_EXISTS", "FETCH_JOB_MISSING", "FETCH_BUSY", "RATE_LIMITED")) code else "CORE_UNAVAILABLE"
+            "FETCH_POLICY_REJECTED", "FETCH_TRUST_UNAVAILABLE", "FETCH_JOB_EXISTS", "FETCH_JOB_MISSING", "FETCH_BUSY", "RATE_LIMITED",
+            "SESSION_DEVICE_KEY_UNAVAILABLE", "SESSION_KEY_INVALID", "SESSION_STATE_INVALID", "SESSION_CANCELLED", "SESSION_REQUIRED",
+            "SESSION_ALREADY_EXISTS", "SESSION_OPERATION_PENDING", "SESSION_NO_PENDING_OPERATION", "SESSION_RESPONSE_REJECTED",
+            "SESSION_PROFILE_SWITCH_REQUIRES_STOP", "SESSION_JOB_EXISTS", "SESSION_JOB_MISSING", "SESSION_BUSY", "SESSION_COMMIT_IN_PROGRESS")) code else "CORE_UNAVAILABLE"
     }
 }

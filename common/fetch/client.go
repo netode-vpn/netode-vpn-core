@@ -126,7 +126,7 @@ func contextCode(ctx context.Context) string {
 	}
 	return "FETCH_DEADLINE"
 }
-func (c Client) attempt(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string) ([]byte, int, int, string) {
+func (c Client) transport(ctx context.Context, node profile.Endpoint, edge Edge, ip string) *http.Transport {
 	transport := &http.Transport{
 		Proxy: nil, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16 * 1024,
 		ForceAttemptHTTP2: false, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
@@ -163,6 +163,10 @@ func (c Client) attempt(ctx context.Context, p Params, path string, node profile
 		}
 		return secure, nil
 	}
+	return transport
+}
+func (c Client) attempt(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string) ([]byte, int, int, string) {
+	transport := c.transport(ctx, node, edge, ip)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+edge.ServerName+path, nil)

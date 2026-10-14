@@ -300,6 +300,7 @@ class NetodeVpnService : VpnService() {
 
     override fun onRevoke() {
         CoreFetch.cancelAll()
+        CoreSession.cancelAll()
         cancelRecovery()
         onWorker { try { CoreRuntime.disableRecovery() } catch (_: Exception) {
             CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE"
