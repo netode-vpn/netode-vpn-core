@@ -15,5 +15,9 @@ sequential root rotation, a restricted neutral VLESS/Reality profile and atomic
 Keystore/DataStore storage are integrated in CoreApi v2. Android currently pins
 PUBLIC laboratory keys in DEBUG only; production trust/session scope is not
 configured and release refuses signed-profile installation. Outbound-only API,
-authenticated time bootstrap, full neutral routing and always-on recovery remain
-pending. No production user credentials are included.
+authenticated time bootstrap and full neutral routing remain pending. Debug signed
+profiles support sticky/always-on startup, bounded-rate network retries and local
+recovery intent in the encrypted state. Release always-on remains disabled until
+production trust/session scope is configured. System lockdown requires user settings
+and separate device acceptance; sticky restart alone does not prevent direct traffic.
+No production user credentials are included.

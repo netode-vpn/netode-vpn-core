@@ -47,6 +47,13 @@ type State struct {
 	Delegation  *Accepted             `json:"delegation"`
 	Profile     *SavedProfile         `json:"profile"`
 	Checkpoints []envelope.Checkpoint `json:"checkpoints"`
+	Recovery    *Recovery             `json:"recovery,omitempty"`
+}
+
+// Local intent, authenticated by the platform store; never supplied by a mirror.
+type Recovery struct {
+	EndpointID string `json:"endpoint_id"`
+	Desired    bool   `json:"desired"`
 }
 type Request struct {
 	V      int             `json:"v"`
@@ -137,6 +144,9 @@ func read(raw []byte, pin trust.Root) (State, map[uint64]trust.Root, error) {
 		return s, nil, ErrState
 	}
 	if len(raw) > 0 && (envelope.DecodeStrict(raw, &s) != nil || s.V != 1 || len(s.Roots) > 32 || len(s.Checkpoints) > 32) {
+		return s, nil, ErrState
+	}
+	if s.Recovery != nil && (len(s.Recovery.EndpointID) < 1 || len(s.Recovery.EndpointID) > 64) {
 		return s, nil, ErrState
 	}
 	roots := map[uint64]trust.Root{pin.Version: pin}
@@ -268,7 +278,9 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		return Result{}, e
 	}
 	n, e := now(s.Clock, sample)
-	if e != nil {
+	// Stopping must remain possible with expired access or an untrusted clock.
+	// This operation never advances the clock or discards rollback checkpoints.
+	if e != nil && r.Op != "stop" {
 		return Result{}, e
 	}
 	result := Result{Response: Reply{2, r.ID, "OK", nil}}
@@ -279,6 +291,10 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 	_ = json.Unmarshal(r.Params, &input)
 	current := roots[pin.Version+uint64(len(s.Roots))]
 	switch r.Op {
+	case "stop":
+		if s.Recovery != nil {
+			s.Recovery.Desired = false
+		}
 	case "rotate_root":
 		next, err := trust.Rotate(input.Envelope, current, time.Unix(n, 0))
 		if err != nil {
@@ -372,7 +388,13 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		for _, endpoint := range b.Endpoints {
 			ids = append(ids, endpoint.ID)
 		}
-		result.Response.Data = map[string]any{"endpoint_ids": ids, "offline_until": b.OfflineUntil, "refresh_due": n >= b.RefreshAfter, "fresh_at": s.Profile.FreshAt}
+		var selected any
+		desired := false
+		if s.Recovery != nil {
+			selected = s.Recovery.EndpointID
+			desired = s.Recovery.Desired
+		}
+		result.Response.Data = map[string]any{"endpoint_ids": ids, "offline_until": b.OfflineUntil, "refresh_due": n >= b.RefreshAfter, "fresh_at": s.Profile.FreshAt, "recovery_endpoint": selected, "recovery_desired": desired}
 		if r.Op == "start" {
 			var p struct {
 				ID string `json:"endpoint_id"`
@@ -382,10 +404,12 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 			if err != nil {
 				return Result{}, err
 			}
+			s.Recovery = &Recovery{p.ID, true}
 			mutated = true
 		}
 	case "clear_profile":
 		s.Profile = nil
+		s.Recovery = nil
 		mutated = true
 	default:
 		return Result{}, ErrRequest

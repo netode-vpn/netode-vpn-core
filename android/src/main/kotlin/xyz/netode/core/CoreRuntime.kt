@@ -40,19 +40,42 @@ internal object CoreRuntime {
         val raw = Netapi.coreTransaction(old, request, debugRoot.toByteArray(), debugScope.toByteArray(), clock())
         try { return JSONObject(String(raw, Charsets.UTF_8)) } finally { raw.fill(0) }
     }
-    fun transaction(request: ByteArray): JSONObject = runBlocking { lock.withLock {
+    fun transaction(request: ByteArray, cancelled: () -> Boolean = { false }): JSONObject = runBlocking { lock.withLock {
         var result: JSONObject? = null
         val state = store!!.update { old ->
-            transition(old, request).also { result = it }.getJSONObject("state").toString().toByteArray()
+            check(!cancelled()) { "START_CANCELLED" }
+            val next = transition(old, request)
+            check(!cancelled()) { "START_CANCELLED" }
+            next.also { result = it }.getJSONObject("state").toString().toByteArray()
         }
         state.fill(0)
         result!!
     } }
-    fun prepareStart(endpoint: String): Pair<String, String> {
+    fun prepareStart(endpoint: String, cancelled: () -> Boolean = { false }): Pair<String, String> {
         val request = JSONObject().put("v", 2).put("id", "service-start").put("op", "start")
             .put("params", JSONObject().put("endpoint_id", endpoint)).toString().toByteArray()
-        val result = transaction(request)
+        val result = transaction(request, cancelled)
         return result.getString("config") to result.getString("node")
+    }
+    fun profileStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "service-profile")
+        .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray())
+        .getJSONObject("response").getJSONObject("data")
+    fun recoveryEndpoint(alwaysOn: Boolean): String {
+        val status = profileStatus()
+        check(alwaysOn || status.getBoolean("recovery_desired")) { "RECOVERY_DISABLED" }
+        val ids = status.getJSONArray("endpoint_ids")
+        val selected = if (status.isNull("recovery_endpoint")) null else status.getString("recovery_endpoint")
+        if (selected != null) {
+            check((0 until ids.length()).any { ids.getString(it) == selected }) { "NO_SAVED_PROFILE" }
+            return selected
+        }
+        check(alwaysOn && ids.length() > 0) { "NO_SAVED_PROFILE" }
+        return ids.getString(0)
+    }
+    fun disableRecovery() {
+        if (!configured()) return
+        transaction(JSONObject().put("v", 2).put("id", "service-stop").put("op", "stop")
+            .put("params", JSONObject()).toString().toByteArray())
     }
     fun failureCode(failure: Exception): String {
         if (failure is CorruptionException) return "CACHE_UNAVAILABLE"
@@ -60,6 +83,6 @@ internal object CoreRuntime {
         val code = failure.message.orEmpty()
         return if (code in setOf("TRUST_UNCONFIGURED", "CLOCK_REQUIRES_SYNC", "NO_SAVED_PROFILE",
             "ROLLBACK_REJECTED", "PROFILE_TIME_INVALID", "TRUST_REJECTED", "SIGNATURE_REJECTED",
-            "SCOPE_REJECTED", "CACHE_INVALID", "INVALID_REQUEST")) code else "CORE_UNAVAILABLE"
+            "SCOPE_REJECTED", "CACHE_INVALID", "INVALID_REQUEST", "RECOVERY_DISABLED")) code else "CORE_UNAVAILABLE"
     }
 }

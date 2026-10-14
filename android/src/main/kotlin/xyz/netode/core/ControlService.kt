@@ -38,8 +38,12 @@ class ControlService : Service() {
                         .put("engine_version", Netapi.version())
                         .put("error", CoreStatus.error ?: JSONObject.NULL)
                         .put("node_address", CoreStatus.nodeAddress ?: JSONObject.NULL)
+                        .put("protection", CoreStatus.activeService?.protectionStatus() ?: JSONObject.NULL)
                         .toString().toByteArray(Charsets.UTF_8)
                     "stop" -> {
+                        CoreStatus.activeService?.cancelRecovery()
+                        try { CoreRuntime.disableRecovery() }
+                        catch (_: Exception) { CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE" }
                         if (CoreStatus.activeService != null) {
                             startService(Intent(this@ControlService, NetodeVpnService::class.java).setAction(NetodeVpnService.STOP))
                         } else synchronized(CoreStatus) {
@@ -91,9 +95,11 @@ class ControlService : Service() {
             when (request.getString("op")) {
                 "capabilities" -> reply.put("data", JSONObject().put("trust_configured", CoreRuntime.configured())
                     .put("production_trust", false).put("profile_schema", 1)
-                    .put("outbound_only", false).put("always_on", false)
+                    .put("outbound_only", false).put("always_on", CoreRuntime.configured())
                     .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile"))))
-                "status" -> reply.put("data", JSONObject().put("phase", CoreStatus.phase).put("error", CoreStatus.error ?: JSONObject.NULL))
+                "status" -> reply.put("data", (CoreStatus.activeService?.protectionStatus() ?: JSONObject()
+                    .put("always_on_enabled", false).put("lockdown_enabled", false).put("system_protection_known", false))
+                    .put("phase", CoreStatus.phase).put("error", CoreStatus.error ?: JSONObject.NULL))
                 "stop" -> { binder.call("{\"v\":1,\"op\":\"stop\"}".toByteArray()); reply.put("code", "ACCEPTED") }
                 "start" -> {
                     if (android.net.VpnService.prepare(this) != null) reply.put("code", "CONSENT_REQUIRED")

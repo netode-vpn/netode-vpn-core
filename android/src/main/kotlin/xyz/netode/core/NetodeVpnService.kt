@@ -36,15 +36,19 @@ class NetodeVpnService : VpnService() {
         const val TEST_DIAGNOSTICS = "lab_diagnostics"
         private const val CHANNEL = "connection"
         private const val NOTIFICATION_ID = 1
+        // Serialize destruction of an old service and startup of its replacement.
+        private val engineWorker = Executors.newSingleThreadExecutor()
     }
 
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = engineWorker
     private val generation = AtomicLong()
     private val main = Handler(Looper.getMainLooper())
     private var engine: CommandServer? = null
     private var platform: AndroidPlatform? = null
     internal var tun: ParcelFileDescriptor? = null
     internal var dnsServer = "1.1.1.1"
+    private var retryAttempt = 0
+    @Volatile private var recoveryAllowed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -57,30 +61,42 @@ class NetodeVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if ((intent?.action == START_LAB && BuildConfig.DEBUG) || intent?.action == START_SAVED) {
-            val saved = intent.action == START_SAVED
-            val endpoint = if (saved) intent.getStringExtra(ENDPOINT) else null
-            val profile = if (saved) byteArrayOf() else intent.getByteArrayExtra(PROFILE)
-            if (profile == null || (!saved && profile.size !in 1..4096) || (saved && (endpoint.isNullOrEmpty() || endpoint.length > 64)) || prepare(this) != null) {
+        val restoring = intent == null || intent.action == SERVICE_INTERFACE || intent.action == null
+        val saved = intent?.action == START_SAVED || restoring
+        if ((intent?.action == START_LAB && BuildConfig.DEBUG) || saved) {
+            val endpoint = if (intent?.action == START_SAVED) intent.getStringExtra(ENDPOINT) else null
+            val profile = if (saved) byteArrayOf() else intent?.getByteArrayExtra(PROFILE)
+            if (profile == null || (!saved && profile.size !in 1..4096) ||
+                (intent?.action == START_SAVED && (endpoint.isNullOrEmpty() || endpoint.length > 64)) || prepare(this) != null ||
+                (saved && !CoreRuntime.configured())) {
                 CoreStatus.error = "NO_PROFILE_OR_CONSENT"
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
             showNotification()
+            main.removeCallbacksAndMessages(null)
+            retryAttempt = 0
+            recoveryAllowed = saved
             filesDir.resolve("lab/engine-error.json").delete()
             val ticket = generation.incrementAndGet()
             CoreStatus.error = null
             CoreStatus.phase = "STARTING"
             CoreStatus.savedStartPending = saved
-            val nodeDns = intent.getBooleanExtra(TEST_DNS, false)
-            val diagnostics = intent.getBooleanExtra(TEST_DIAGNOSTICS, false)
-            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint) }
-        } else {
+            val nodeDns = !saved && intent?.getBooleanExtra(TEST_DNS, false) == true
+            val diagnostics = !saved && intent?.getBooleanExtra(TEST_DIAGNOSTICS, false) == true
+            val systemStart = intent != null && (intent.action == SERVICE_INTERFACE || intent.action == null)
+            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint, restoring, systemStart) }
+            return if (saved) START_STICKY else START_NOT_STICKY
+        } else if (intent?.action == STOP) {
             val ticket = generation.incrementAndGet()
+            recoveryAllowed = false
+            main.removeCallbacksAndMessages(null)
             CoreStatus.phase = "STOPPING"
             CoreStatus.savedStartPending = false
             worker.execute {
+                try { CoreRuntime.disableRecovery() } catch (_: Exception) { CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE" }
                 closeEngine()
+                if (generation.get() == ticket) CoreStatus.phase = "STOPPED"
                 main.post {
                     if (generation.get() == ticket) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -92,12 +108,17 @@ class NetodeVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean, savedEndpoint: String? = null) {
+    private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean,
+        savedEndpoint: String? = null, restoring: Boolean = false, systemStart: Boolean = false) {
         if (generation.get() != ticket) { profile.fill(0); return }
         var stage = "COMPOSE"
+        var endpoint = savedEndpoint
         try {
             closeEngine()
-            var config = if (savedEndpoint != null) CoreRuntime.prepareStart(savedEndpoint).first else Netapi.composeLabProfile(profile)
+            if (restoring) endpoint = CoreRuntime.recoveryEndpoint(systemStart || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn))
+            if (endpoint == null) CoreRuntime.disableRecovery()
+            var config = if (endpoint != null) CoreRuntime.prepareStart(endpoint!!) { generation.get() != ticket }.first else Netapi.composeLabProfile(profile)
+            if (generation.get() != ticket) { closeEngine(); return }
             val counters = ConcurrentHashMap<String, AtomicInteger>()
             CoreStatus.diagnostics = counters
             if (BuildConfig.DEBUG && diagnostics) {
@@ -158,23 +179,66 @@ class NetodeVpnService : VpnService() {
             }
             CoreStatus.error = null
             CoreStatus.nodeAddress = JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
-            CoreStatus.savedProfileActive = savedEndpoint != null
+            CoreStatus.savedProfileActive = endpoint != null
             CoreStatus.savedStartPending = false
             CoreStatus.phase = "CONNECTED"
+            main.post { if (generation.get() == ticket && endpoint != null) {
+                retryAttempt = 0
+                monitorCache(ticket)
+            } }
         } catch (failure: Exception) {
             recordStartFailure(stage, failure, profile)
             closeEngine()
             if (generation.get() == ticket) {
                 CoreStatus.savedStartPending = false
                 CoreStatus.phase = "FAILED"
-                CoreStatus.error = if (savedEndpoint != null && stage == "COMPOSE")
+                CoreStatus.error = if ((savedEndpoint != null || restoring) && stage == "COMPOSE")
                     "SAVED_START_FAILED_${CoreRuntime.failureCode(failure)}" else "ENGINE_START_FAILED_$stage"
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                main.post { if (generation.get() == ticket) {
+                    if (recoveryAllowed && endpoint != null && RecoveryPolicy.retryable(stage)) {
+                        val delay = RecoveryPolicy.delayMillis(retryAttempt)
+                        retryAttempt = (retryAttempt + 1).coerceAtMost(4)
+                        main.postDelayed({ if (generation.get() == ticket && recoveryAllowed) {
+                            CoreStatus.phase = "STARTING"; CoreStatus.savedStartPending = true
+                            onWorker { startEngine(byteArrayOf(), ticket, false, false, endpoint) }
+                        } }, delay)
+                    } else {
+                        recoveryAllowed = false
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                } }
             }
         } finally {
             profile.fill(0)
         }
+    }
+
+    private fun monitorCache(ticket: Long) {
+        main.postDelayed({ if (generation.get() == ticket && recoveryAllowed) {
+            onWorker {
+                try { CoreRuntime.profileStatus() }
+                catch (failure: Exception) {
+                    main.post { if (generation.get() == ticket) {
+                        CoreStatus.error = "SAVED_PROFILE_INVALID_${CoreRuntime.failureCode(failure)}"
+                        requestStop()
+                    } }
+                    return@onWorker
+                }
+                main.post { if (generation.get() == ticket && recoveryAllowed) monitorCache(ticket) }
+            }
+        } }, 30_000L)
+    }
+
+    internal fun protectionStatus(): JSONObject = JSONObject()
+        .put("always_on_enabled", Build.VERSION.SDK_INT >= 29 && isAlwaysOn)
+        .put("lockdown_enabled", Build.VERSION.SDK_INT >= 29 && isLockdownEnabled)
+        .put("system_protection_known", Build.VERSION.SDK_INT >= 29)
+
+    internal fun cancelRecovery() {
+        generation.incrementAndGet()
+        recoveryAllowed = false
+        main.removeCallbacksAndMessages(null)
     }
 
     private fun recordStartFailure(stage: String, failure: Exception, profile: ByteArray) {
@@ -235,6 +299,10 @@ class NetodeVpnService : VpnService() {
     private fun requestStop() { startService(Intent(this, NetodeVpnService::class.java).setAction(STOP)) }
 
     override fun onRevoke() {
+        cancelRecovery()
+        onWorker { try { CoreRuntime.disableRecovery() } catch (_: Exception) {
+            CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE"
+        } }
         if (BuildConfig.DEBUG) {
             try {
                 val target = filesDir.resolve("lab/revoke-event.json")
@@ -248,6 +316,8 @@ class NetodeVpnService : VpnService() {
 
     override fun onDestroy() {
         generation.incrementAndGet()
+        recoveryAllowed = false
+        main.removeCallbacksAndMessages(null)
         synchronized(CoreStatus) {
             if (CoreStatus.activeService === this) {
                 CoreStatus.activeService = null; CoreStatus.savedStartPending = false
@@ -259,7 +329,6 @@ class NetodeVpnService : VpnService() {
                 if (CoreStatus.activeService == null && CoreStatus.phase != "FAILED") CoreStatus.phase = "STOPPED"
             }
         }
-        worker.shutdown()
         super.onDestroy()
     }
 }

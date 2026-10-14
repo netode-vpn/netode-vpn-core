@@ -161,3 +161,74 @@ func TestSignedEndpointCannotTargetLocalServices(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryIntentIsLocalAndStopPreservesClockAndCheckpoints(t *testing.T) {
+	state, _, sample := install(t)
+	apply := func(raw []byte, op string, params map[string]any, clock Sample) Result {
+		t.Helper()
+		r, err := Apply(raw, labfixture.Request("recovery", op, params), labfixture.Root(), labfixture.Scope(), clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	r := apply(state, "profile_status", map[string]any{}, sample)
+	if r.Response.Data.(map[string]any)["recovery_desired"] != false {
+		t.Fatal("old state opted into recovery")
+	}
+	r = apply(state, "start", map[string]any{"endpoint_id": "lab-node"}, sample)
+	var armed State
+	if json.Unmarshal(r.State, &armed) != nil || armed.Recovery == nil || !armed.Recovery.Desired || armed.Recovery.EndpointID != "lab-node" {
+		t.Fatal("verified start did not persist selection")
+	}
+	// A new signed bundle cannot overwrite the local user's stop/start intent.
+	bundle := labfixture.Bundle(testTime, labfixture.Endpoint())
+	newer := labfixture.Request("new", "install_profile", map[string]any{"envelope": json.RawMessage(labfixture.Profile(testTime, 11, bundle, labfixture.Scope()))})
+	r, err := Apply(r.State, newer, labfixture.Root(), labfixture.Scope(), sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeStop := r.State
+	var before State
+	_ = json.Unmarshal(beforeStop, &before)
+	badClock := Sample{1, 5, sample.Boot + 1}
+	r = apply(beforeStop, "stop", map[string]any{}, badClock)
+	var stopped State
+	_ = json.Unmarshal(r.State, &stopped)
+	if stopped.Recovery.Desired || stopped.Recovery.EndpointID != "lab-node" || stopped.Clock != before.Clock || len(stopped.Checkpoints) != 1 || stopped.Profile == nil {
+		t.Fatal("stop erased selection/access or changed trusted clock")
+	}
+	r = apply(r.State, "clear_profile", map[string]any{}, sample)
+	stopped = State{}
+	_ = json.Unmarshal(r.State, &stopped)
+	if stopped.Recovery != nil || len(stopped.Checkpoints) != 1 {
+		t.Fatal("clear kept recovery or erased rollback protection")
+	}
+}
+
+func TestRecoveryCannotAcceptExpiredRevokedOrMissingEndpoint(t *testing.T) {
+	state, _, sample := install(t)
+	start := labfixture.Request("start", "start", map[string]any{"endpoint_id": "lab-node"})
+	r, err := Apply(state, start, labfixture.Root(), labfixture.Scope(), sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state = r.State
+	sample.Elapsed += 86400 * 1000
+	if _, err = Apply(state, start, labfixture.Root(), labfixture.Scope(), sample); !errors.Is(err, envelope.ErrTime) {
+		t.Fatal("expired recovery accepted", err)
+	}
+	sample.Elapsed = 1000
+	revoke := labfixture.Request("revoke", "install_trust", map[string]any{"envelope": json.RawMessage(labfixture.Delegation(testTime, 2, []string{"lab-profile"}))})
+	r, err = Apply(state, revoke, labfixture.Root(), labfixture.Scope(), sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Apply(r.State, start, labfixture.Root(), labfixture.Scope(), sample); !errors.Is(err, trust.ErrTrust) {
+		t.Fatal("revoked recovery accepted", err)
+	}
+	missing := labfixture.Request("missing", "start", map[string]any{"endpoint_id": "unknown"})
+	if _, err = Apply(state, missing, labfixture.Root(), labfixture.Scope(), sample); err == nil {
+		t.Fatal("unknown recovery endpoint accepted")
+	}
+}
