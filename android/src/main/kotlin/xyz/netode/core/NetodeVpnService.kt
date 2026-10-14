@@ -49,7 +49,9 @@ class NetodeVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             showNotification()
+            filesDir.resolve("lab/engine-error.json").delete()
             val ticket = generation.incrementAndGet()
+            CoreStatus.error = null
             CoreStatus.phase = "STARTING"
             worker.execute { startEngine(profile, ticket) }
         } else {
@@ -67,6 +69,7 @@ class NetodeVpnService : VpnService() {
 
     private fun startEngine(profile: ByteArray, ticket: Long) {
         if (generation.get() != ticket) { profile.fill(0); return }
+        var stage = "COMPOSE"
         try {
             closeEngine()
             val config = Netapi.composeLabProfile(profile)
@@ -80,7 +83,9 @@ class NetodeVpnService : VpnService() {
                 debug = false
                 logMaxLines = 0
             }
+            stage = "SETUP"
             Libbox.setup(setup)
+            stage = "VALIDATE"
             Libbox.checkConfig(config)
             val p = AndroidPlatform(this)
             platform = p
@@ -91,8 +96,10 @@ class NetodeVpnService : VpnService() {
                 override fun setSystemProxyEnabled(enabled: Boolean) { throw IOException("System proxy is forbidden") }
                 override fun writeDebugMessage(message: String?) { }
             }
+            stage = "CREATE_ENGINE"
             engine = Libbox.newCommandServer(handler, p)
             // CommandServer.start() opens a gRPC listener. Never call it.
+            stage = "START_ENGINE"
             engine!!.startOrReloadService(config, OverrideOptions())
             if (generation.get() != ticket) {
                 closeEngine()
@@ -101,17 +108,38 @@ class NetodeVpnService : VpnService() {
             CoreStatus.error = null
             CoreStatus.nodeAddress = JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
             CoreStatus.phase = "CONNECTED"
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            recordStartFailure(stage, failure, profile)
             closeEngine()
             if (generation.get() == ticket) {
                 CoreStatus.phase = "FAILED"
-                CoreStatus.error = "ENGINE_START_FAILED"
+                CoreStatus.error = "ENGINE_START_FAILED_$stage"
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
         } finally {
             profile.fill(0)
         }
+    }
+
+    private fun recordStartFailure(stage: String, failure: Exception, profile: ByteArray) {
+        if (!BuildConfig.DEBUG) return
+        try {
+            var message = failure.message.orEmpty()
+            val input = JSONObject(String(profile, Charsets.UTF_8))
+            val values = input.keys().asSequence().mapNotNull { input.opt(it) as? String }
+                .filter { it.isNotEmpty() }.sortedByDescending { it.length }.toList()
+            for (value in values) {
+                val escaped = JSONObject.quote(value).removeSurrounding("\"")
+                message = message.replace(escaped, "[redacted]", ignoreCase = true)
+                    .replace(value, "[redacted]", ignoreCase = true)
+            }
+            val target = filesDir.resolve("lab/engine-error.json")
+            target.parentFile!!.mkdirs()
+            target.writeText(JSONObject().put("stage", stage)
+                .put("exception", failure.javaClass.simpleName)
+                .put("message", message.take(2048)).toString(), Charsets.UTF_8)
+        } catch (_: Exception) { }
     }
 
     private fun closeEngine() {
@@ -147,7 +175,7 @@ class NetodeVpnService : VpnService() {
 
     override fun onDestroy() {
         generation.incrementAndGet()
-        worker.execute { closeEngine(); CoreStatus.phase = "STOPPED" }
+        worker.execute { closeEngine(); if (CoreStatus.phase != "FAILED") CoreStatus.phase = "STOPPED" }
         worker.shutdown()
         super.onDestroy()
     }

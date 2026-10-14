@@ -8,8 +8,10 @@ native build deliberately uses the recorded source tree, not that archive.
 
 JNI bindings are generated with `github.com/sagernet/gomobile` v0.1.12.
 The native build enables `engine_singbox`, `with_gvisor`, `with_quic`,
-`with_utls`, `badlinkname`, and `tfogo_checklinkname0`. It does not enable
-`with_clash_api`, `with_v2ray_api`, `with_naive_outbound` or Tailscale.
+`with_utls`, `with_clash_api`, `badlinkname`, and `tfogo_checklinkname0`.
+The Clash tracker constructor is required by libbox's service startup; no
+external controller address is configured and no HTTP controller is started.
+The build does not enable `with_v2ray_api`, `with_naive_outbound` or Tailscale.
 
 `go.mod` and `go.sum` record the dependency graph. This notice is a build record,
 not a completed license audit. Before distributing an APK, generate the complete
