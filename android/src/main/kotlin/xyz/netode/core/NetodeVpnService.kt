@@ -167,7 +167,8 @@ class NetodeVpnService : VpnService() {
             if (generation.get() == ticket) {
                 CoreStatus.savedStartPending = false
                 CoreStatus.phase = "FAILED"
-                CoreStatus.error = if (savedEndpoint != null) "SAVED_START_FAILED_${CoreRuntime.failureCode(failure)}" else "ENGINE_START_FAILED_$stage"
+                CoreStatus.error = if (savedEndpoint != null && stage == "COMPOSE")
+                    "SAVED_START_FAILED_${CoreRuntime.failureCode(failure)}" else "ENGINE_START_FAILED_$stage"
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -179,6 +180,13 @@ class NetodeVpnService : VpnService() {
     private fun recordStartFailure(stage: String, failure: Exception, profile: ByteArray) {
         if (!BuildConfig.DEBUG) return
         try {
+            if (profile.isEmpty()) {
+                val target = filesDir.resolve("lab/engine-error.json")
+                target.parentFile!!.mkdirs()
+                target.writeText(JSONObject().put("stage", stage)
+                    .put("exception", failure.javaClass.simpleName).toString(), Charsets.UTF_8)
+                return
+            }
             var message = failure.message.orEmpty()
             val input = JSONObject(String(profile, Charsets.UTF_8))
             val values = input.keys().asSequence().mapNotNull { input.opt(it) as? String }
