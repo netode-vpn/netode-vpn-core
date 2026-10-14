@@ -23,6 +23,7 @@ func main() {
 	version := flag.Uint64("trust-version", 1, "laboratory delegation version")
 	apiPolicy := flag.String("api-policy", "", "public lab API policy file")
 	stagingPublic := flag.String("staging-public", "", "public staging signer descriptor, DEBUG roots only")
+	backendPublic := flag.String("backend-public", "", "public backend profile-policy.json, DEBUG roots only")
 	bootstrapSeq := flag.Uint64("bootstrap-sequence", 10, "laboratory bootstrap sequence")
 	flag.Parse()
 	if *rootOnly {
@@ -50,7 +51,7 @@ func main() {
 		}
 	}
 	now := time.Now().UTC()
-	var extra *trust.Role
+	extras := []trust.Role{}
 	if *stagingPublic != "" {
 		if *apiPolicy == "" {
 			panic("staging requires root-authorized API policy")
@@ -72,7 +73,29 @@ func main() {
 		if e != nil || len(key) != 32 || kid != "staging-profile" || epoch != 1 || maxSeq != 1000000 {
 			panic("staging signer invalid")
 		}
-		extra = &trust.Role{KeyID: kid, Kind: "profile", Epoch: epoch, MaxSequence: maxSeq, PublicKey: public, NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 7*86400}
+		extras = append(extras, trust.Role{KeyID: kid, Kind: "profile", Epoch: epoch, MaxSequence: maxSeq, PublicKey: public, NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 7*86400})
+	}
+	if *backendPublic != "" {
+		if *apiPolicy == "" {
+			panic("backend requires root-authorized API policy")
+		}
+		raw, e := os.ReadFile(*backendPublic)
+		var policy struct {
+			KID       string `json:"kid"`
+			Epoch     uint64 `json:"epoch"`
+			MaxSeq    uint64 `json:"max_seq"`
+			NotBefore int64  `json:"not_before"`
+			NotAfter  int64  `json:"not_after"`
+			Public    string `json:"public_key"`
+		}
+		if e != nil || len(raw) > 8192 || envelope.DecodeStrict(raw, &policy) != nil || envelope.ExactMembers(raw, "kid", "epoch", "max_seq", "not_before", "not_after", "public_key") != nil {
+			panic("backend public policy invalid")
+		}
+		key, e := base64.RawURLEncoding.Strict().DecodeString(policy.Public)
+		if e != nil || len(key) != 32 || policy.KID != "mobile-profile-v1" || policy.Epoch != 1 || policy.MaxSeq != 1000000 || policy.NotBefore < 0 || policy.NotBefore > now.Unix() || policy.NotAfter <= now.Unix() || policy.NotAfter > now.Unix()+89*86400 {
+			panic("backend signer authority invalid")
+		}
+		extras = append(extras, trust.Role{KeyID: policy.KID, Kind: "profile", Epoch: policy.Epoch, MaxSequence: policy.MaxSeq, PublicKey: policy.Public, NotBefore: max(policy.NotBefore, now.Unix()-60), NotAfter: policy.NotAfter})
 	}
 	bundle := labfixture.Bundle(now, p)
 	request := func(id, op string, raw []byte) json.RawMessage {
@@ -88,6 +111,9 @@ func main() {
 		if envelope.DecodeStrict(raw, &m) != nil {
 			panic("API policy invalid")
 		}
+		if *backendPublic != "" && fetch.ValidateMobileRealm("production", "password_login", m.Edges) != nil {
+			panic("backend API realm policy invalid")
+		}
 		encoded := labfixture.Bootstrap(now, *bootstrapSeq, m)
 		a := envelope.Authority{KeyID: "lab-bootstrap", Kind: envelope.Bootstrap, Epoch: 1, MaxSequence: 1000, PublicKey: labfixture.Key(55).Public().(ed25519.PublicKey), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(89 * 24 * time.Hour)}
 		o, err := envelope.Verify(encoded, a, envelope.Scope{}, now)
@@ -101,7 +127,11 @@ func main() {
 		if err != nil {
 			panic("API identity policy invalid")
 		}
-		fixtures["trust"] = request("trust-test", "install_trust", labfixture.DelegationWithAPIAndRole(now, *version, []string{}, digest, extra))
+		delegation := labfixture.DelegationWithAPIAndRoles(now, *version, []string{}, digest, extras)
+		if _, _, err := trust.Verify(delegation, labfixture.Root(), now); err != nil {
+			panic("generated authority invalid")
+		}
+		fixtures["trust"] = request("trust-test", "install_trust", delegation)
 		fixtures["bootstrap"] = request("bootstrap-test", "install_bootstrap", encoded)
 	}
 	alternate := bundle

@@ -29,6 +29,8 @@ internal object CoreSession {
         override fun execute(request: JSONObject, identity: DeviceIdentity): JSONObject {
             val coreTimeStarted=CoreRuntime.currentTime()
             val staging=request.optBoolean("_staging",false);request.remove("_staging")
+            val realm=request.optString("_realm",if(staging) "staging" else "lab");request.remove("_realm")
+            check(realm in setOf("lab","staging","production") && (!staging || realm=="staging")) {"SESSION_STATE_INVALID"}
             val account=if(request.getString("operation") in setOf("profile","logout")) {
                 val payload=request.getString("access").split('.')[1]
                 JSONObject(String(Base64.decode(payload,Base64.URL_SAFE or Base64.NO_WRAP),Charsets.UTF_8)).getString("sub")
@@ -37,11 +39,15 @@ internal object CoreSession {
             val network=FetchNetwork(context)
             val platform=object: MobilePlatform {
                 override fun protectNode(fd: Int) = network.protectNode(fd)
-                override fun certificates() = if(staging) stagingCa(context) else network.certificates()
+                override fun certificates() = when(realm) {
+                    "staging"->testCa(context,"staging")
+                    "production"->if(BuildConfig.DEBUG && context.noBackupFilesDir.resolve("core/backend-ca.pem").exists()) testCa(context,"backend") else network.certificates()
+                    else->network.certificates()
+                }
                 override fun proof(method: String,target: String,access: String,nonce: String) = identity.proof(method,target,access,nonce)
             }
             val raw=request.toString().toByteArray()
-            val session=try { CoreRuntime.newMobile(raw,identity.thumb,scope,platform,staging) } finally { raw.fill(0);scope.fill(0) }
+            val session=try { CoreRuntime.newMobile(raw,identity.thumb,scope,platform,realm) } finally { raw.fill(0);scope.fill(0) }
             synchronized(monitor) { if(cancelled) session.cancel();active=session }
             try {
                 val result=session.run()
@@ -88,6 +94,7 @@ internal object CoreSession {
                 val result=when(job.operation) {
                     "session_login" -> m.login(request.getJSONObject("params").getString("grant"),request.getJSONObject("params").getString("subscription_id"),cancelled)
                     "session_staging_login" -> m.stagingLogin(request.getJSONObject("params").getString("email"),request.getJSONObject("params").getString("password"),request.getJSONObject("params").getString("subscription_id"),cancelled)
+                    "session_password_login" -> m.passwordLogin(request.getJSONObject("params").getString("email"),request.getJSONObject("params").getString("password"),request.getJSONObject("params").getString("subscription_id"),cancelled)
                     "session_logout" -> m.logout(cancelled)
                     "session_abort_login" -> m.abortLogin(cancelled)
                     "session_refresh" -> m.refresh(cancelled)
@@ -111,16 +118,19 @@ internal object CoreSession {
         JSONObject().put("job_id",id).put("state",j.state).put("code",j.code).put("transport",j.transport ?: JSONObject.NULL)
     }
     fun summary(): JSONObject=synchronized(jobs) { JSONObject(summary.toString()).put("busy",current!=null) }
-    private fun stagingCa(context: Context): String {
-        check(BuildConfig.DEBUG);val file=context.noBackupFilesDir.resolve("core/staging-ca.pem")
+    private fun testCa(context: Context,kind: String): String {
+        check(BuildConfig.DEBUG && kind in setOf("staging","backend"));val file=context.noBackupFilesDir.resolve("core/$kind-ca.pem")
         check(file.length() in 64..8192) {"FETCH_TRUST_UNAVAILABLE"};return file.readText(Charsets.US_ASCII)
     }
-    fun installStagingCa(context: Context,value: String): String=synchronized(jobs) {
+    fun installStagingCa(context: Context,value: String): String=installTestCa(context,value,"staging")
+    fun installBackendCa(context: Context,value: String): String=installTestCa(context,value,"backend")
+    private fun installTestCa(context: Context,value: String,kind: String): String=synchronized(jobs) {
         check(BuildConfig.DEBUG && current==null) {"SESSION_BUSY"}
         val raw=Base64.decode(value,Base64.NO_WRAP);check(raw.size in 64..8192)
         val input=raw.inputStream();val certificate=java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(input) as java.security.cert.X509Certificate
         check(input.readBytes().all {it.toInt() in listOf(9,10,13,32)});certificate.checkValidity();check(certificate.basicConstraints>=0)
-        val file=context.noBackupFilesDir.resolve("core/staging-ca.pem");file.parentFile!!.mkdirs()
+        check(kind in setOf("staging","backend"))
+        val file=context.noBackupFilesDir.resolve("core/$kind-ca.pem");file.parentFile!!.mkdirs()
         val atomic=android.util.AtomicFile(file);val output=atomic.startWrite()
         try {output.write(raw);atomic.finishWrite(output)} catch(failure: Exception) {atomic.failWrite(output);throw failure} finally {raw.fill(0)}
         "OK"

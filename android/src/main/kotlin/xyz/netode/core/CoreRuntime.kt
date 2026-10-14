@@ -47,10 +47,14 @@ internal object CoreRuntime {
         val raw=store!!.read()
         try { Netapi.coreTime(raw,debugRoot.toByteArray(),clock()) } finally { raw.fill(0) }
     } }
-    fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform, staging: Boolean=false): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
+    fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform, realm: String="lab"): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
         check(configured()) { "TRUST_UNCONFIGURED" };val raw=store!!.read()
-        try { if(staging) Netapi.newStagingMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
-              else Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform) } finally { raw.fill(0) }
+        try { when(realm) {
+            "staging"->Netapi.newStagingMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
+            "production"->Netapi.newProductionMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
+            "lab"->Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
+            else->error("SESSION_STATE_INVALID")
+        } } finally { raw.fill(0) }
     } }
     fun installSessionProfile(body: ByteArray, expected: ByteArray): String=runBlocking { lock.withLock {
         val request=JSONObject().put("v",2).put("id","session-profile").put("op","install_profile")

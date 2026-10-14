@@ -33,11 +33,12 @@ type Result struct {
 	EgressMatchesNode bool      `json:"egress_matches_node,omitempty"`
 }
 type Client struct {
-	Dial     Dial
-	Roots    *x509.CertPool
-	Nodes    []profile.Endpoint
-	Edges    []Edge
-	Validate func([]byte, profile.Endpoint) error
+	MobileRealm string // Explicit session-owner policy; never inferred from response tokens.
+	Dial        Dial
+	Roots       *x509.CertPool
+	Nodes       []profile.Endpoint
+	Edges       []Edge
+	Validate    func([]byte, profile.Endpoint) error
 }
 
 // Sequential, bounded failover for reads only. No refresh or payment retries.

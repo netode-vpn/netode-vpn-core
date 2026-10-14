@@ -87,7 +87,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	}
 	switch r.Op {
-	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_logout", "session_abort_login", "session_self_test", "session_staging_self_test":
+	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_logout", "session_abort_login", "session_self_test", "session_staging_self_test", "session_backend_self_test":
 		if string(r.Params) != "{}" {
 			var p map[string]json.RawMessage
 			if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
@@ -124,7 +124,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		if _, e := fetch.ParseMobile(encoded); e != nil {
 			return r, ErrRequest
 		}
-	case "session_staging_login":
+	case "session_staging_login", "session_password_login":
 		var p struct {
 			Email        string `json:"email"`
 			Password     string `json:"password"`
@@ -133,11 +133,15 @@ func ParseRequest(raw []byte) (Request, error) {
 		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "email", "password", "subscription_id") != nil {
 			return r, ErrRequest
 		}
-		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "staging_login", Email: p.Email, Password: p.Password, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
+		operation := "staging_login"
+		if r.Op == "session_password_login" {
+			operation = "password_login"
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: operation, Email: p.Email, Password: p.Password, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
 		if _, e := fetch.ParseMobile(encoded); e != nil {
 			return r, ErrRequest
 		}
-	case "session_staging_ca":
+	case "session_staging_ca", "session_backend_ca":
 		var p struct {
 			Certificate string `json:"certificate"`
 		}

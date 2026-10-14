@@ -98,7 +98,8 @@ class ControlService : Service() {
                     .put("production_trust", false).put("profile_schema", 1)
                     .put("outbound_only", CoreRuntime.configured()).put("always_on", CoreRuntime.configured())
                     .put("mobile_sessions",BuildConfig.DEBUG)
-                    .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile", "install_bootstrap", "bootstrap_status", "fetch", "fetch_status", "cancel_fetch", "session_status", "session_login", "session_staging_login", "session_staging_ca", "session_logout", "session_abort_login", "session_refresh", "session_retry", "session_profile", "session_job_status", "cancel_session"))))
+                    .put("backend_protocol",BuildConfig.DEBUG)
+                    .put("commands", org.json.JSONArray(listOf("status", "start", "stop", "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile", "install_bootstrap", "bootstrap_status", "fetch", "fetch_status", "cancel_fetch", "session_status", "session_login", "session_staging_login", "session_staging_ca", "session_password_login", "session_backend_ca", "session_logout", "session_abort_login", "session_refresh", "session_retry", "session_profile", "session_job_status", "cancel_session"))))
                 "status" -> reply.put("data", (CoreStatus.activeService?.protectionStatus() ?: JSONObject()
                     .put("always_on_enabled", false).put("lockdown_enabled", false).put("system_protection_known", false))
                     .put("phase", CoreStatus.phase).put("error", CoreStatus.error ?: JSONObject.NULL))
@@ -108,13 +109,15 @@ class ControlService : Service() {
                 "cancel_fetch" -> reply.put("code", CoreFetch.cancel(request.getJSONObject("params").getString("job_id")))
                 "session_status" -> reply.put("data",CoreSession.summary())
                 "session_staging_ca" -> reply.put("code",CoreSession.installStagingCa(this,request.getJSONObject("params").getString("certificate")))
+                "session_backend_ca" -> reply.put("code",CoreSession.installBackendCa(this,request.getJSONObject("params").getString("certificate")))
                 "session_self_test" -> { check(BuildConfig.DEBUG);reply.put("data",JSONObject().put("passed",SessionChecks.run(this))) }
                 "session_staging_self_test" -> { check(BuildConfig.DEBUG);reply.put("data",JSONObject().put("passed",StagingSessionChecks.run(this))) }
+                "session_backend_self_test" -> { check(BuildConfig.DEBUG);reply.put("data",JSONObject().put("passed",BackendSessionChecks.run(this))) }
                 "session_restart_prepare", "session_restart_verify" -> reply.put("data",SessionRestartCheck.run(this,
                     request.getJSONObject("params").getString("checkpoint"),request.getString("op")=="session_restart_prepare"))
                 "session_job_status" -> reply.put("data",CoreSession.status(request.getJSONObject("params").getString("job_id")))
                 "cancel_session" -> reply.put("code",CoreSession.cancel(request.getJSONObject("params").getString("job_id")))
-                "session_login", "session_staging_login", "session_logout", "session_abort_login", "session_refresh", "session_retry", "session_profile" -> reply.put("code","ACCEPTED").put("data",CoreSession.start(this,request))
+                "session_login", "session_staging_login", "session_password_login", "session_logout", "session_abort_login", "session_refresh", "session_retry", "session_profile" -> reply.put("code","ACCEPTED").put("data",CoreSession.start(this,request))
                 "start" -> {
                     if (android.net.VpnService.prepare(this) != null) reply.put("code", "CONSENT_REQUIRED")
                     else {

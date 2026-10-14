@@ -37,12 +37,15 @@ type MobileSession struct {
 }
 
 func NewMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform) (*MobileSession, error) {
-	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, false)
+	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, "lab")
 }
 func NewStagingMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform) (*MobileSession, error) {
-	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, true)
+	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, "staging")
 }
-func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform, staging bool) (*MobileSession, error) {
+func NewProductionMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform) (*MobileSession, error) {
+	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, "production")
+}
+func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform, realm string) (*MobileSession, error) {
 	if platform == nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
@@ -56,7 +59,7 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 		return nil, errors.New("INVALID_CONTEXT")
 	}
 	r, e := fetch.ParseMobile(request)
-	if e != nil || !staging && r.Operation == "staging_login" || staging && r.Operation == "lab_login" {
+	if e != nil || fetch.ValidateMobileRealm(realm, r.Operation, nil) != nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
 	var expected envelope.Scope
@@ -67,12 +70,8 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	if e != nil {
 		return nil, errors.New(cache.Code(e))
 	}
-	if staging {
-		for _, edge := range m.Edges {
-			if edge.ServerName != "staging-api.netode.test" && edge.ServerName != "backup-staging-api.netode.test" {
-				return nil, errors.New("FETCH_POLICY_REJECTED")
-			}
-		}
+	if fetch.ValidateMobileRealm(realm, r.Operation, m.Edges) != nil {
+		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
 	now, e := cache.CurrentTime(state, root, sample)
 	if e != nil {
@@ -85,7 +84,7 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &MobileSession{ctx: ctx, cancel: cancel, request: r, platform: platform, thumb: thumb, now: now, state: append([]byte(nil), state...)}
 	created := time.Now()
-	s.client = fetch.Client{Nodes: nodes, Edges: m.Edges, Roots: roots, Dial: func(ctx context.Context, n profile.Endpoint, target string) (net.Conn, error) {
+	s.client = fetch.Client{MobileRealm: realm, Nodes: nodes, Edges: m.Edges, Roots: roots, Dial: func(ctx context.Context, n profile.Endpoint, target string) (net.Conn, error) {
 		return dialNode(ctx, n, target, platform)
 	}, Validate: func(body []byte, _ profile.Endpoint) error {
 		if r.Operation == "logout" {
@@ -104,8 +103,10 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 			return e
 		}
 		parse := fetch.ParseLabTokens
-		if staging {
+		if realm == "staging" {
 			parse = fetch.ParseStagingTokens
+		} else if realm == "production" {
+			parse = fetch.ParseProductionTokens
 		}
 		_, e := parse(body, thumb, now+int64(time.Since(created).Seconds()))
 		return e
@@ -173,6 +174,13 @@ func ValidateMobileTokens(raw []byte, thumb string, now int64) ([]byte, error) {
 
 func ValidateStagingMobileTokens(raw []byte, thumb string, now int64) ([]byte, error) {
 	r, e := fetch.ParseStagingTokens(raw, thumb, now)
+	if e != nil {
+		return nil, errors.New("SESSION_RESPONSE_REJECTED")
+	}
+	return json.Marshal(r)
+}
+func ValidateProductionMobileTokens(raw []byte, thumb string, now int64) ([]byte, error) {
+	r, e := fetch.ParseProductionTokens(raw, thumb, now)
 	if e != nil {
 		return nil, errors.New("SESSION_RESPONSE_REJECTED")
 	}

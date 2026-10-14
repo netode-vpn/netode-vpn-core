@@ -38,6 +38,10 @@ func ParseStagingTokens(raw []byte, thumb string, now int64) (Tokens, error) {
 	return parseTokens(raw, thumb, now, "mobile-staging-session-1", "urn:netode:mobile-api-staging", "netode-mobile-staging-profile")
 }
 
+func ParseProductionTokens(raw []byte, thumb string, now int64) (Tokens, error) {
+	return parseTokens(raw, thumb, now, "mobile-session-v1", "urn:netode:mobile-api", "netode-mobile-profile")
+}
+
 func parseTokens(raw []byte, thumb string, now int64, kid, issuer, audience string) (Tokens, error) {
 	var r struct {
 		Access  string `json:"access_token"`

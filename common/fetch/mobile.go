@@ -52,7 +52,7 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		return r, ErrPolicy
 	}
 	fields := []string{"operation", "access", "refresh", "grant", "subscription_id", "idempotency_key"}
-	if r.Operation == "staging_login" {
+	if r.Operation == "staging_login" || r.Operation == "password_login" {
 		fields = append(fields, "email", "password")
 	}
 	if envelope.ExactMembers(raw, fields...) != nil {
@@ -69,11 +69,25 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		}
 	}
 	switch r.Operation {
-	case "staging_login":
-		// Synthetic accounts only. Real authentication needs an independently
-		// authorized production policy and explicit realm in the session owner.
-		if r.Email != strings.ToLower(strings.TrimSpace(r.Email)) || !strings.HasSuffix(r.Email, ".invalid") || len(r.Email) > 255 || strings.Count(r.Email, "@") != 1 || strings.ContainsAny(r.Email, " \r\n\t") || len(r.Password) < 12 || len(r.Password) > 1024 || !utf8.ValidString(r.Password) || !identifier(r.Subscription) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Refresh != "" || r.Grant != "" {
+	case "staging_login", "password_login":
+		minimum := 8
+		if r.Operation == "staging_login" {
+			minimum = 12
+			if !strings.HasSuffix(r.Email, ".invalid") {
+				return r, ErrPolicy
+			}
+		}
+		parts := strings.Split(r.Email, "@")
+		if r.Email != strings.ToLower(strings.TrimSpace(r.Email)) || !utf8.ValidString(r.Email) || len(r.Email) > 255 || len(parts) != 2 || parts[0] == "" || !strings.Contains(parts[1], ".") || strings.ContainsAny(r.Email, " \r\n\t") || len(r.Password) < minimum || len(r.Password) > 1024 || !utf8.ValidString(r.Password) || !identifier(r.Subscription) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Refresh != "" || r.Grant != "" {
 			return r, ErrPolicy
+		}
+		if r.Operation == "password_login" {
+			if len(r.Subscription) > 19 || r.Subscription[0] == '0' {
+				return r, ErrPolicy
+			}
+			if id, e := strconv.ParseInt(r.Subscription, 10, 64); e != nil || id <= 0 {
+				return r, ErrPolicy
+			}
 		}
 	case "lab_login":
 		if !mobileSecret(r.Grant) || !identifier(r.Subscription) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Refresh != "" {
@@ -91,6 +105,30 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		return r, ErrPolicy
 	}
 	return r, nil
+}
+
+// TLS names and pins are already threshold-root authorized by PrepareFetch.
+// This additional realm check keeps real credentials away from old fixtures.
+func ValidateMobileRealm(realm, operation string, edges []Edge) error {
+	if realm != "lab" && realm != "staging" && realm != "production" {
+		return ErrPolicy
+	}
+	loginRealm := map[string]string{"lab_login": "lab", "staging_login": "staging", "password_login": "production"}
+	if expected, ok := loginRealm[operation]; ok && expected != realm {
+		return ErrPolicy
+	}
+	for _, edge := range edges {
+		if edge.Validate() != nil {
+			return ErrPolicy
+		}
+		if realm == "staging" && edge.ServerName != "staging-api.netode.test" && edge.ServerName != "backup-staging-api.netode.test" {
+			return ErrPolicy
+		}
+		if realm == "production" && (strings.HasSuffix(edge.ServerName, ".test") || strings.HasSuffix(edge.ServerName, ".invalid")) {
+			return ErrPolicy
+		}
+	}
+	return nil
 }
 
 // RunMobile retries only the typed lab login/refresh with the SAME persisted key,
@@ -111,6 +149,13 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 		if e.Validate() != nil || r.Operation == "staging_login" && e.ServerName != "staging-api.netode.test" && e.ServerName != "backup-staging-api.netode.test" {
 			return result
 		}
+	}
+	if c.MobileRealm != "" {
+		if ValidateMobileRealm(c.MobileRealm, r.Operation, c.Edges) != nil {
+			return result
+		}
+	} else if r.Operation == "password_login" {
+		return result // Production requires an explicitly selected realm.
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -177,11 +222,11 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	return result
 }
 func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileProof, nonce string, node profile.Endpoint, edge Edge, ip string) ([]byte, int, int, string, string) {
-	path := map[string]string{"lab_login": "/api/m/v1/auth/session", "staging_login": "/api/m/v1/auth/session", "refresh": "/api/m/v1/auth/refresh", "profile": "/api/m/v1/profile", "logout": "/api/m/v1/auth/logout"}[r.Operation]
+	path := map[string]string{"lab_login": "/api/m/v1/auth/session", "staging_login": "/api/m/v1/auth/session", "password_login": "/api/m/v1/auth/session", "refresh": "/api/m/v1/auth/refresh", "profile": "/api/m/v1/profile", "logout": "/api/m/v1/auth/logout"}[r.Operation]
 	method := http.MethodPost
 	var body []byte
 	switch r.Operation {
-	case "staging_login":
+	case "staging_login", "password_login":
 		body, _ = json.Marshal(map[string]string{"email": r.Email, "password": r.Password, "subscription_id": r.Subscription})
 	case "lab_login":
 		body, _ = json.Marshal(map[string]string{"grant": r.Grant, "subscription_id": r.Subscription})
