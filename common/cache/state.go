@@ -87,7 +87,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	}
 	switch r.Op {
-	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_self_test":
+	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_logout", "session_abort_login", "session_self_test", "session_staging_self_test":
 		if string(r.Params) != "{}" {
 			var p map[string]json.RawMessage
 			if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
@@ -122,6 +122,26 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "lab_login", Grant: p.Grant, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
 		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_staging_login":
+		var p struct {
+			Email        string `json:"email"`
+			Password     string `json:"password"`
+			Subscription string `json:"subscription_id"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "email", "password", "subscription_id") != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "staging_login", Email: p.Email, Password: p.Password, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
+		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_staging_ca":
+		var p struct {
+			Certificate string `json:"certificate"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "certificate") != nil || len(p.Certificate) < 64 || len(p.Certificate) > 8192 {
 			return r, ErrRequest
 		}
 	case "session_restart_prepare", "session_restart_verify":
@@ -179,7 +199,18 @@ func now(c Clock, s Sample) (int64, error) {
 	}
 	return n, nil
 }
-func advance(c Clock, s Sample, n int64) Clock { return Clock{n, s.Elapsed, s.Boot, n} }
+func advance(c Clock, s Sample, n int64) Clock {
+	elapsed := s.Elapsed
+	if c.Unix > 0 && c.Boot == s.Boot && s.Elapsed >= c.Elapsed {
+		delta := (s.Elapsed - c.Elapsed) / 1000
+		if n == c.Unix+delta {
+			// Retain fractional milliseconds. Re-anchoring to every sample loses
+			// them and frequent status polling can freeze the trusted clock.
+			elapsed = c.Elapsed + delta*1000
+		}
+	}
+	return Clock{n, elapsed, s.Boot, n}
+}
 func read(raw []byte, pin trust.Root) (State, map[uint64]trust.Root, error) {
 	s := State{V: 1, Roots: []Accepted{}, Checkpoints: []envelope.Checkpoint{}}
 	if len(raw) > MaxStateBytes || pin.Validate() != nil {

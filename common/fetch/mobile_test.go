@@ -3,6 +3,7 @@ package fetch_test
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -12,6 +13,33 @@ import (
 	"sync/atomic"
 	"testing"
 )
+
+func TestStagingPasswordIsRestrictedBeforeProofOrDial(t *testing.T) {
+	r := fetch.MobileRequest{Operation: "staging_login", Email: "android@netode.invalid", Password: "synthetic-password", Subscription: "1", Idempotency: "abcdefghijklmnop"}
+	raw, _ := json.Marshal(r)
+	if _, e := fetch.ParseMobile(raw); e != nil {
+		t.Fatal("valid synthetic request rejected")
+	}
+	r.Email = "person@example.org"
+	raw, _ = json.Marshal(r)
+	if _, e := fetch.ParseMobile(raw); e == nil {
+		t.Fatal("real account accepted by staging path")
+	}
+	r.Email = "android@netode.invalid"
+	client := fetch.Client{Roots: x509.NewCertPool(), Nodes: []profile.Endpoint{node()}, Edges: []fetch.Edge{{ID: "cdn", ServerName: "api.example", Addresses: []string{"192.0.2.20"}, Pins: []string{strings.Repeat("A", 43)}}},
+		Validate: func([]byte, profile.Endpoint) error { return nil },
+		Dial: func(context.Context, profile.Endpoint, string) (net.Conn, error) {
+			t.Fatal("password reached an unauthorized origin")
+			return nil, fetch.ErrPolicy
+		}}
+	result := client.RunMobile(context.Background(), r, func(string, string, string, string) (string, error) {
+		t.Fatal("unauthorized origin received proof")
+		return "", fetch.ErrPolicy
+	})
+	if result.Code != "FETCH_POLICY_REJECTED" {
+		t.Fatal(result.Code)
+	}
+}
 
 func TestMobileProofPolicyRejectsBeforeDial(t *testing.T) {
 	_, ca, pin := server(t, "api.example", func(http.ResponseWriter, *http.Request) { t.Error("unexpected request") })

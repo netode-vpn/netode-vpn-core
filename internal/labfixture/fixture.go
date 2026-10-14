@@ -38,6 +38,9 @@ func Delegation(now time.Time, version uint64, revoked []string) []byte {
 	return DelegationWithAPI(now, version, revoked, "")
 }
 func DelegationWithAPI(now time.Time, version uint64, revoked []string, digest string) []byte {
+	return DelegationWithAPIAndRole(now, version, revoked, digest, nil)
+}
+func DelegationWithAPIAndRole(now time.Time, version uint64, revoked []string, digest string, extra *trust.Role) []byte {
 	if revoked == nil {
 		revoked = []string{}
 	}
@@ -58,6 +61,9 @@ func DelegationWithAPI(now time.Time, version uint64, revoked []string, digest s
 			roles[len(roles)-1].Epoch = 2
 			roles[len(roles)-1].PublicKey = base64.RawURLEncoding.EncodeToString(Key(56).Public().(ed25519.PublicKey))
 		}
+	}
+	if extra != nil {
+		roles = append(roles, *extra)
 	}
 	d := trust.Delegation{V: 1, Type: "delegation", Version: version, RootVersion: 1, IssuedAt: now.Unix() - 60, ExpiresAt: now.Unix() + 89*86400, Roles: roles, Revoked: revoked, APIIdentityDigest: digest}
 	return Sign(trust.DelegationType, d, []string{"lab-root-a", "lab-root-b"}, []ed25519.PrivateKey{Key(50), Key(51)})

@@ -14,6 +14,7 @@ internal object CoreSession {
         var state="RUNNING"
         var code="ACCEPTED"
         var finished=0L
+        var transport: JSONObject?=null
     }
     private val jobs=LinkedHashMap<String,Job>()
     private val worker=Executors.newSingleThreadExecutor()
@@ -26,7 +27,9 @@ internal object CoreSession {
         private var cancelled=false
         fun reset()=synchronized(monitor) { check(active==null);cancelled=false }
         override fun execute(request: JSONObject, identity: DeviceIdentity): JSONObject {
-            val account=if(request.getString("operation")=="profile") {
+            val coreTimeStarted=CoreRuntime.currentTime()
+            val staging=request.optBoolean("_staging",false);request.remove("_staging")
+            val account=if(request.getString("operation") in setOf("profile","logout")) {
                 val payload=request.getString("access").split('.')[1]
                 JSONObject(String(Base64.decode(payload,Base64.URL_SAFE or Base64.NO_WRAP),Charsets.UTF_8)).getString("sub")
             } else "lab-account"
@@ -34,15 +37,21 @@ internal object CoreSession {
             val network=FetchNetwork(context)
             val platform=object: MobilePlatform {
                 override fun protectNode(fd: Int) = network.protectNode(fd)
-                override fun certificates() = network.certificates()
+                override fun certificates() = if(staging) stagingCa(context) else network.certificates()
                 override fun proof(method: String,target: String,access: String,nonce: String) = identity.proof(method,target,access,nonce)
             }
             val raw=request.toString().toByteArray()
-            val session=try { CoreRuntime.newMobile(raw,identity.thumb,scope,platform) } finally { raw.fill(0);scope.fill(0) }
+            val session=try { CoreRuntime.newMobile(raw,identity.thumb,scope,platform,staging) } finally { raw.fill(0);scope.fill(0) }
             synchronized(monitor) { if(cancelled) session.cancel();active=session }
             try {
                 val result=session.run()
-                return try { JSONObject(String(result,Charsets.UTF_8)) } finally { result.fill(0) }
+                return try {
+                    val parsed=JSONObject(String(result,Charsets.UTF_8))
+                    val attempts=org.json.JSONArray();val source=parsed.getJSONArray("attempts")
+                    for(i in 0 until source.length()) {val a=source.getJSONObject(i);attempts.put(JSONObject().put("edge_id",a.getString("edge_id")).put("code",a.getString("code")))}
+                    synchronized(jobs) {current?.transport=JSONObject().put("code",parsed.getString("code")).put("attempts",attempts).put("edge_id",parsed.optString("edge_id")).put("core_time_started",coreTimeStarted).put("validation_code",parsed.optString("validation_code"))}
+                    parsed
+                } finally { result.fill(0) }
             } finally { session.cancel();synchronized(monitor) { if(active===session) active=null } }
         }
         override fun cancel()=synchronized(monitor) { cancelled=true;active?.cancel();Unit }
@@ -78,12 +87,15 @@ internal object CoreSession {
                 val cancelled={synchronized(jobs) { job.state=="CANCELLED" }}
                 val result=when(job.operation) {
                     "session_login" -> m.login(request.getJSONObject("params").getString("grant"),request.getJSONObject("params").getString("subscription_id"),cancelled)
+                    "session_staging_login" -> m.stagingLogin(request.getJSONObject("params").getString("email"),request.getJSONObject("params").getString("password"),request.getJSONObject("params").getString("subscription_id"),cancelled)
+                    "session_logout" -> m.logout(cancelled)
+                    "session_abort_login" -> m.abortLogin(cancelled)
                     "session_refresh" -> m.refresh(cancelled)
                     "session_retry" -> m.retry(cancelled)
                     "session_profile" -> m.profile(cancelled)
                     else -> error("INVALID_REQUEST")
                 }
-                synchronized(jobs) { if(job.state!="CANCELLED") { job.code=result;job.state=if(result in setOf("SESSION_UPDATED","SESSION_UNCHANGED","OK","UNCHANGED")) "COMPLETED" else "FAILED" } }
+                synchronized(jobs) { if(job.state!="CANCELLED") { job.code=result;job.state=if(result in setOf("SESSION_UPDATED","SESSION_UNCHANGED","SESSION_LOGGED_OUT","SESSION_LOGIN_ABORTED","OK","UNCHANGED")) "COMPLETED" else "FAILED" } }
             } catch(failure: Exception) {
                 synchronized(jobs) { if(job.state!="CANCELLED") { job.state="FAILED";job.code=CoreRuntime.failureCode(failure) } }
             } finally {
@@ -96,9 +108,23 @@ internal object CoreSession {
     private fun jobForCommit(): Job? = current?.takeIf { it.state=="RUNNING" || it.state=="COMMITTING" }
     fun status(id: String): JSONObject=synchronized(jobs) {
         val j=jobs[id] ?: error("SESSION_JOB_MISSING")
-        JSONObject().put("job_id",id).put("state",j.state).put("code",j.code)
+        JSONObject().put("job_id",id).put("state",j.state).put("code",j.code).put("transport",j.transport ?: JSONObject.NULL)
     }
     fun summary(): JSONObject=synchronized(jobs) { JSONObject(summary.toString()).put("busy",current!=null) }
+    private fun stagingCa(context: Context): String {
+        check(BuildConfig.DEBUG);val file=context.noBackupFilesDir.resolve("core/staging-ca.pem")
+        check(file.length() in 64..8192) {"FETCH_TRUST_UNAVAILABLE"};return file.readText(Charsets.US_ASCII)
+    }
+    fun installStagingCa(context: Context,value: String): String=synchronized(jobs) {
+        check(BuildConfig.DEBUG && current==null) {"SESSION_BUSY"}
+        val raw=Base64.decode(value,Base64.NO_WRAP);check(raw.size in 64..8192)
+        val input=raw.inputStream();val certificate=java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(input) as java.security.cert.X509Certificate
+        check(input.readBytes().all {it.toInt() in listOf(9,10,13,32)});certificate.checkValidity();check(certificate.basicConstraints>=0)
+        val file=context.noBackupFilesDir.resolve("core/staging-ca.pem");file.parentFile!!.mkdirs()
+        val atomic=android.util.AtomicFile(file);val output=atomic.startWrite()
+        try {output.write(raw);atomic.finishWrite(output)} catch(failure: Exception) {atomic.failWrite(output);throw failure} finally {raw.fill(0)}
+        "OK"
+    }
     fun cancel(id: String): String=synchronized(jobs) {
         val j=jobs[id] ?: error("SESSION_JOB_MISSING")
         if(j.state=="COMMITTING") return@synchronized "SESSION_COMMIT_IN_PROGRESS"

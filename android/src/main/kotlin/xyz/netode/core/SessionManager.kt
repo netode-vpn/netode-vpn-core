@@ -48,6 +48,25 @@ internal class SessionManager(context: Context, val file: File, alias: String,
         s.put("pending",JSONObject().put("kind","lab_login").put("key",secret()).put("grant",grant).put("subscription_id",subscription))
         save(s);perform(s,cancelled)
     } }
+    fun stagingLogin(email: String,password: String,subscription: String,cancelled: ()->Boolean): String=runBlocking {lock.withLock {
+        check(BuildConfig.DEBUG);val s=read();check(s.isNull("tokens")) {"SESSION_ALREADY_EXISTS"};check(s.isNull("pending")) {"SESSION_OPERATION_PENDING"}
+        check(!cancelled()) {"SESSION_CANCELLED"}
+        s.put("pending",JSONObject().put("kind","staging_login").put("key",secret()).put("grant","").put("subscription_id",subscription).put("email",email).put("password",password))
+        save(s);perform(s,cancelled)
+    }}
+    fun logout(cancelled: ()->Boolean): String=runBlocking {lock.withLock {
+        val s=read();check(!s.isNull("tokens")) {"SESSION_REQUIRED"};check(s.isNull("pending")) {"SESSION_OPERATION_PENDING"}
+        check(!cancelled()) {"SESSION_CANCELLED"}
+        s.put("pending",JSONObject().put("kind","logout").put("key",secret()).put("grant","").put("subscription_id",""));save(s);perform(s,cancelled)
+    }}
+    fun abortLogin(cancelled: ()->Boolean): String=runBlocking {lock.withLock {
+        val s=read();check(s.isNull("tokens")) {"SESSION_ALREADY_EXISTS"}
+        check(!s.isNull("pending") && s.getJSONObject("pending").getString("kind") in setOf("staging_login","lab_login")) {"SESSION_NO_PENDING_OPERATION"}
+        check(!cancelled() && commit()) {"SESSION_CANCELLED"}
+        // Explicitly forget an abandoned login's encrypted credentials without
+        // changing device identity, paid cache, roots or sequence checkpoints.
+        s.put("pending",JSONObject.NULL).put("reauth",true).put("cooldown",0);save(s);"SESSION_LOGIN_ABORTED"
+    }}
     fun refresh(cancelled: ()->Boolean, force: Boolean=true): String=runBlocking { lock.withLock {
         val s=read();check(!s.isNull("tokens") && !s.getBoolean("reauth")) { "SESSION_REQUIRED" }
         if (!s.isNull("pending")) { check(s.getJSONObject("pending").getString("kind")=="refresh") { "SESSION_OPERATION_PENDING" };return@withLock perform(s,cancelled) }
@@ -63,19 +82,25 @@ internal class SessionManager(context: Context, val file: File, alias: String,
         check(s.getLong("cooldown")<=now()) { "RATE_LIMITED" }
         check(!cancelled()) { "SESSION_CANCELLED" }
         val p=s.getJSONObject("pending");val t=if(s.isNull("tokens")) null else s.getJSONObject("tokens")
-        val request=JSONObject().put("operation",p.getString("kind")).put("access","")
+        val kind=p.getString("kind");val staging=kind=="staging_login" || t?.optString("realm")=="staging"
+        val request=JSONObject().put("operation",kind).put("access",if(kind=="logout") t!!.getString("access") else "")
             .put("refresh",if(p.getString("kind")=="refresh") t!!.getString("refresh") else "")
-            .put("grant",p.getString("grant")).put("subscription_id",p.getString("subscription_id")).put("idempotency_key",p.getString("key"))
+            .put("grant",p.getString("grant")).put("subscription_id",p.getString("subscription_id")).put("idempotency_key",if(kind=="logout") "" else p.getString("key"))
+        if(kind=="staging_login") request.put("email",p.getString("email")).put("password",p.getString("password"))
+        if(staging) request.put("_staging",true)
         val result=wire.execute(request,identity)
         check(!cancelled()) { "SESSION_CANCELLED" }
         val code=result.getString("code")
         if(code=="RATE_LIMITED") { s.put("cooldown",now()+result.optInt("retry_after_seconds",60).coerceIn(1,86400));save(s);return code }
         if(code=="SESSION_REAUTH_REQUIRED") { check(commit()) { "SESSION_CANCELLED" };s.put("tokens",JSONObject.NULL).put("pending",JSONObject.NULL).put("reauth",true);save(s);return code }
+        if(kind=="staging_login" && code=="AUTH_REQUIRED") {check(commit()) {"SESSION_CANCELLED"};s.put("pending",JSONObject.NULL);save(s);return code}
         if(code!="OK") return code // Keep old refresh AND its operation key for retry.
+        if(kind=="logout") {check(commit()) {"SESSION_CANCELLED"};s.put("tokens",JSONObject.NULL).put("pending",JSONObject.NULL).put("reauth",true);save(s);return "SESSION_LOGGED_OUT"}
         val body=android.util.Base64.decode(result.getString("body"),android.util.Base64.NO_WRAP);result.remove("body")
         try {
-            val raw=Netapi.validateMobileTokens(body,identity.thumb,now())
+            val raw=if(staging) Netapi.validateStagingMobileTokens(body,identity.thumb,now()) else Netapi.validateMobileTokens(body,identity.thumb,now())
             val tokens=try { JSONObject(String(raw,Charsets.UTF_8)) } finally { raw.fill(0) }
+            if(staging) tokens.put("realm","staging")
             if(t!=null) check(tokens.getString("session")==t.getString("session") && tokens.getString("account")==t.getString("account")) { "SESSION_RESPONSE_REJECTED" }
             // Commit is deliberately completed even if UI cancels during disk IO.
             // The old pending journal survives any failed/uncertain DataStore write.
@@ -92,6 +117,7 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             check(s.getLong("cooldown")<=now()) { "RATE_LIMITED" }
             check(!cancelled()) { "SESSION_CANCELLED" }
             val request=JSONObject().put("operation","profile").put("access",t.getString("access")).put("refresh","").put("grant","").put("subscription_id","").put("idempotency_key","")
+            if(t.optString("realm")=="staging") request.put("_staging",true)
             val result=wire.execute(request,identity);check(!cancelled()) { "SESSION_CANCELLED" }
             if(result.getString("code")=="RATE_LIMITED") { s.put("cooldown",now()+result.optInt("retry_after_seconds",60).coerceIn(1,86400));save(s) }
             if(result.getString("code")!="OK") return@withLock result.getString("code")

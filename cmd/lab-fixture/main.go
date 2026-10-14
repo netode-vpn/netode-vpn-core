@@ -3,11 +3,13 @@ package main
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
+	"netode.local/netcore/common/trust"
 	"netode.local/netcore/internal/labfixture"
 	"os"
 	"time"
@@ -20,6 +22,7 @@ func main() {
 	sequence := flag.Uint64("sequence", 10, "laboratory profile sequence")
 	version := flag.Uint64("trust-version", 1, "laboratory delegation version")
 	apiPolicy := flag.String("api-policy", "", "public lab API policy file")
+	stagingPublic := flag.String("staging-public", "", "public staging signer descriptor, DEBUG roots only")
 	bootstrapSeq := flag.Uint64("bootstrap-sequence", 10, "laboratory bootstrap sequence")
 	flag.Parse()
 	if *rootOnly {
@@ -47,6 +50,30 @@ func main() {
 		}
 	}
 	now := time.Now().UTC()
+	var extra *trust.Role
+	if *stagingPublic != "" {
+		if *apiPolicy == "" {
+			panic("staging requires root-authorized API policy")
+		}
+		raw, e := os.ReadFile(*stagingPublic)
+		if e != nil || len(raw) > 8192 {
+			panic("staging public descriptor unavailable")
+		}
+		var values map[string]json.RawMessage
+		if envelope.DecodeStrict(raw, &values) != nil {
+			panic("staging public descriptor invalid")
+		}
+		var public, kid string
+		var epoch, maxSeq uint64
+		if json.Unmarshal(values["profile_public_key"], &public) != nil || json.Unmarshal(values["profile_kid"], &kid) != nil || json.Unmarshal(values["profile_epoch"], &epoch) != nil || json.Unmarshal(values["profile_max_sequence"], &maxSeq) != nil {
+			panic("staging signer invalid")
+		}
+		key, e := base64.RawURLEncoding.Strict().DecodeString(public)
+		if e != nil || len(key) != 32 || kid != "staging-profile" || epoch != 1 || maxSeq != 1000000 {
+			panic("staging signer invalid")
+		}
+		extra = &trust.Role{KeyID: kid, Kind: "profile", Epoch: epoch, MaxSequence: maxSeq, PublicKey: public, NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 7*86400}
+	}
 	bundle := labfixture.Bundle(now, p)
 	request := func(id, op string, raw []byte) json.RawMessage {
 		return labfixture.Request(id, op, map[string]any{"envelope": json.RawMessage(raw)})
@@ -74,7 +101,7 @@ func main() {
 		if err != nil {
 			panic("API identity policy invalid")
 		}
-		fixtures["trust"] = request("trust-test", "install_trust", labfixture.DelegationWithAPI(now, *version, []string{}, digest))
+		fixtures["trust"] = request("trust-test", "install_trust", labfixture.DelegationWithAPIAndRole(now, *version, []string{}, digest, extra))
 		fixtures["bootstrap"] = request("bootstrap-test", "install_bootstrap", encoded)
 	}
 	alternate := bundle

@@ -18,7 +18,27 @@ type Tokens struct {
 	Expires int64  `json:"expires"`
 }
 
+func ValidateLogout(raw []byte) error {
+	var r struct {
+		V      int    `json:"v"`
+		Status string `json:"status"`
+	}
+	if envelope.DecodeStrict(raw, &r) != nil || envelope.ExactMembers(raw, "v", "status") != nil || r.V != 1 || r.Status != "logged_out" {
+		return ErrPolicy
+	}
+	return nil
+}
+
 func ParseLabTokens(raw []byte, thumb string, now int64) (Tokens, error) {
+	return parseTokens(raw, thumb, now, "mobile-lab-session-1", "urn:netode:mobile-api-lab", "netode-mobile-lab-profile")
+}
+
+// Explicit staging realm; never auto-detect the issuer from an untrusted JWT.
+func ParseStagingTokens(raw []byte, thumb string, now int64) (Tokens, error) {
+	return parseTokens(raw, thumb, now, "mobile-staging-session-1", "urn:netode:mobile-api-staging", "netode-mobile-staging-profile")
+}
+
+func parseTokens(raw []byte, thumb string, now int64, kid, issuer, audience string) (Tokens, error) {
 	var r struct {
 		Access  string `json:"access_token"`
 		Refresh string `json:"refresh_token"`
@@ -65,12 +85,12 @@ func ParseLabTokens(raw []byte, thumb string, now int64) (Tokens, error) {
 			JKT string `json:"jkt"`
 		} `json:"cnf"`
 	}
-	if envelope.DecodeStrict(h, &header) != nil || envelope.ExactMembers(h, "typ", "alg", "kid") != nil || header.Typ != "at+jwt" || header.Alg != "EdDSA" || header.KID != "mobile-lab-session-1" || envelope.DecodeStrict(p, &claims) != nil || envelope.ExactMembers(p, "iss", "aud", "sub", "sid", "iat", "exp", "scope", "cnf") != nil {
+	if envelope.DecodeStrict(h, &header) != nil || envelope.ExactMembers(h, "typ", "alg", "kid") != nil || header.Typ != "at+jwt" || header.Alg != "EdDSA" || header.KID != kid || envelope.DecodeStrict(p, &claims) != nil || envelope.ExactMembers(p, "iss", "aud", "sub", "sid", "iat", "exp", "scope", "cnf") != nil {
 		return result, ErrPolicy
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(p, &fields)
-	if envelope.ExactMembers(fields["cnf"], "jkt") != nil || claims.Iss != "urn:netode:mobile-api-lab" || claims.Aud != "netode-mobile-lab-profile" || claims.Scope != "profile:read" || !identifier(claims.Sub) || len(claims.SID) != 43 || claims.CNF.JKT != thumb || claims.IAT > now+5 || claims.IAT < now-900 || claims.Exp <= now || claims.Exp > claims.IAT+900 || claims.Exp-claims.IAT != r.Expires {
+	if envelope.ExactMembers(fields["cnf"], "jkt") != nil || claims.Iss != issuer || claims.Aud != audience || claims.Scope != "profile:read" || !identifier(claims.Sub) || len(claims.SID) != 43 || claims.CNF.JKT != thumb || claims.IAT > now+5 || claims.IAT < now-900 || claims.Exp <= now || claims.Exp > claims.IAT+900 || claims.Exp-claims.IAT != r.Expires {
 		return result, ErrPolicy
 	}
 	if b, e := base64.RawURLEncoding.Strict().DecodeString(claims.SID); e != nil || len(b) != 32 {

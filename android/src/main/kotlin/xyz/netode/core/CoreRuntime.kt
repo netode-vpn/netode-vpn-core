@@ -47,9 +47,10 @@ internal object CoreRuntime {
         val raw=store!!.read()
         try { Netapi.coreTime(raw,debugRoot.toByteArray(),clock()) } finally { raw.fill(0) }
     } }
-    fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
+    fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform, staging: Boolean=false): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
         check(configured()) { "TRUST_UNCONFIGURED" };val raw=store!!.read()
-        try { Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform) } finally { raw.fill(0) }
+        try { if(staging) Netapi.newStagingMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
+              else Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform) } finally { raw.fill(0) }
     } }
     fun installSessionProfile(body: ByteArray, expected: ByteArray): String=runBlocking { lock.withLock {
         val request=JSONObject().put("v",2).put("id","session-profile").put("op","install_profile")

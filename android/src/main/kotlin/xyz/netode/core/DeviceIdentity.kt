@@ -64,7 +64,7 @@ internal class DeviceIdentity(context: Context, private val alias: String, creat
         val uri = URI(target)
         check(method in setOf("GET", "POST") && uri.scheme == "https" && uri.host != null &&
             uri.userInfo == null && uri.query == null && uri.fragment == null && uri.port == -1 &&
-            uri.path in setOf("/api/m/v1/auth/session", "/api/m/v1/auth/refresh", "/api/m/v1/profile")) { "SESSION_PROOF_TARGET_REJECTED" }
+            uri.path in setOf("/api/m/v1/auth/session", "/api/m/v1/auth/refresh", "/api/m/v1/auth/logout", "/api/m/v1/profile")) { "SESSION_PROOF_TARGET_REJECTED" }
         check(nonce.length <= 512 && access.length <= 4096)
         val jwk = JSONObject().put("kty","EC").put("crv","P-256").put("x",x).put("y",y)
         val header = JSONObject().put("typ","dpop+jwt").put("alg","ES256").put("jwk",jwk)

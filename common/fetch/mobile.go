@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Private worker input. IPC supplies only an operation; the session owner supplies
@@ -24,6 +25,8 @@ type MobileRequest struct {
 	Grant        string `json:"grant"`
 	Subscription string `json:"subscription_id"`
 	Idempotency  string `json:"idempotency_key"`
+	Email        string `json:"email,omitempty"`
+	Password     string `json:"password,omitempty"`
 }
 type MobileProof func(method, target, access, nonce string) (string, error)
 
@@ -45,7 +48,14 @@ func mobileOperationKey(s string) bool {
 
 func ParseMobile(raw []byte) (MobileRequest, error) {
 	var r MobileRequest
-	if len(raw) > 16384 || envelope.DecodeStrict(raw, &r) != nil || envelope.ExactMembers(raw, "operation", "access", "refresh", "grant", "subscription_id", "idempotency_key") != nil {
+	if len(raw) > 16384 || envelope.DecodeStrict(raw, &r) != nil {
+		return r, ErrPolicy
+	}
+	fields := []string{"operation", "access", "refresh", "grant", "subscription_id", "idempotency_key"}
+	if r.Operation == "staging_login" {
+		fields = append(fields, "email", "password")
+	}
+	if envelope.ExactMembers(raw, fields...) != nil {
 		return r, ErrPolicy
 	}
 	for _, s := range []string{r.Access, r.Refresh, r.Grant, r.Subscription, r.Idempotency} {
@@ -59,6 +69,12 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		}
 	}
 	switch r.Operation {
+	case "staging_login":
+		// Synthetic accounts only. Real authentication needs an independently
+		// authorized production policy and explicit realm in the session owner.
+		if r.Email != strings.ToLower(strings.TrimSpace(r.Email)) || !strings.HasSuffix(r.Email, ".invalid") || len(r.Email) > 255 || strings.Count(r.Email, "@") != 1 || strings.ContainsAny(r.Email, " \r\n\t") || len(r.Password) < 12 || len(r.Password) > 1024 || !utf8.ValidString(r.Password) || !identifier(r.Subscription) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Refresh != "" || r.Grant != "" {
+			return r, ErrPolicy
+		}
 	case "lab_login":
 		if !mobileSecret(r.Grant) || !identifier(r.Subscription) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Refresh != "" {
 			return r, ErrPolicy
@@ -67,7 +83,7 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		if !mobileSecret(r.Refresh) || !mobileOperationKey(r.Idempotency) || r.Access != "" || r.Grant != "" || r.Subscription != "" {
 			return r, ErrPolicy
 		}
-	case "profile":
+	case "profile", "logout":
 		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" {
 			return r, ErrPolicy
 		}
@@ -92,7 +108,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 		}
 	}
 	for _, e := range c.Edges {
-		if e.Validate() != nil {
+		if e.Validate() != nil || r.Operation == "staging_login" && e.ServerName != "staging-api.netode.test" && e.ServerName != "backup-staging-api.netode.test" {
 			return result
 		}
 	}
@@ -161,14 +177,18 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	return result
 }
 func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileProof, nonce string, node profile.Endpoint, edge Edge, ip string) ([]byte, int, int, string, string) {
-	path := map[string]string{"lab_login": "/api/m/v1/auth/session", "refresh": "/api/m/v1/auth/refresh", "profile": "/api/m/v1/profile"}[r.Operation]
+	path := map[string]string{"lab_login": "/api/m/v1/auth/session", "staging_login": "/api/m/v1/auth/session", "refresh": "/api/m/v1/auth/refresh", "profile": "/api/m/v1/profile", "logout": "/api/m/v1/auth/logout"}[r.Operation]
 	method := http.MethodPost
 	var body []byte
 	switch r.Operation {
+	case "staging_login":
+		body, _ = json.Marshal(map[string]string{"email": r.Email, "password": r.Password, "subscription_id": r.Subscription})
 	case "lab_login":
 		body, _ = json.Marshal(map[string]string{"grant": r.Grant, "subscription_id": r.Subscription})
 	case "refresh":
 		body, _ = json.Marshal(map[string]string{"refresh_token": r.Refresh})
+	case "logout":
+		body = []byte("{}")
 	case "profile":
 		method = http.MethodGet
 	}

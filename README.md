@@ -30,5 +30,11 @@ login/refresh journal and one session actor in :vpn. Typed mobile requests use
 DPoP on each attempt through the same root-authorized, node-only TLS transport.
 Saved-profile scope is reverified from the accepted cache; first installation
 still requires the authenticated session scope. The mobile laboratory issuer is
-not production authorization. Android journal/device-proof tests and host HTTPS
-API tests are separate; live phone-to-server authentication remains pending.
+not production authorization. A separate DEBUG staging password realm is wired
+to root-authorized TLS and a synthetic Python API. Actual phone login, refresh,
+signed profile and backup recovery after a committed-but-lost refresh reply were
+verified through the VPN node. Paid cached VPN recovered while both API ingress
+were stopped, including actual process death. Production accounts, independent
+infrastructure, trusted time and first-install bootstrap remain pending. API
+logout does not revoke node credentials; abandoned login credentials can be
+explicitly cleared without resetting device identity or cache checkpoints.
