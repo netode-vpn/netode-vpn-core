@@ -41,6 +41,7 @@ class ControlService : Service() {
                         .put("protection", CoreStatus.activeService?.protectionStatus() ?: JSONObject.NULL)
                         .toString().toByteArray(Charsets.UTF_8)
                     "stop" -> {
+                        stopService(Intent(this@ControlService, VpnRecoveryService::class.java))
                         CoreStatus.activeService?.cancelRecovery()
                         try { CoreRuntime.disableRecovery() }
                         catch (_: Exception) { CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE" }

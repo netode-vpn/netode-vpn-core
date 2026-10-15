@@ -1,10 +1,6 @@
 package xyz.netode.core
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Intent
-import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -29,13 +25,12 @@ class NetodeVpnService : VpnService() {
     companion object {
         const val START_LAB = "xyz.netode.core.START_LAB"
         const val START_SAVED = "xyz.netode.core.START_SAVED"
+        internal const val RESTORE_SAVED = "xyz.netode.core.RESTORE_SAVED"
         const val ENDPOINT = "endpoint_id"
         const val STOP = "xyz.netode.core.STOP"
         const val PROFILE = "lab_profile"
         const val TEST_DNS = "lab_node_dns"
         const val TEST_DIAGNOSTICS = "lab_diagnostics"
-        private const val CHANNEL = "connection"
-        private const val NOTIFICATION_ID = 1
         // Serialize destruction of an old service and startup of its replacement.
         private val engineWorker = Executors.newSingleThreadExecutor()
     }
@@ -61,7 +56,16 @@ class NetodeVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val restoring = intent == null || intent.action == SERVICE_INTERFACE || intent.action == null
+        val guardedRestore = intent?.action == RESTORE_SAVED
+        if (guardedRestore && (CoreStatus.phase == "STOPPING" ||
+                (CoreStatus.phase == "FAILED" && !recoveryAllowed))) {
+            stopRecoveryService()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        // An initial guardian bind or rebind must not reload a live/retrying engine.
+        if (guardedRestore && recoveryAllowed) return START_STICKY
+        val restoring = guardedRestore || intent == null || intent.action == SERVICE_INTERFACE || intent.action == null
         val saved = intent?.action == START_SAVED || restoring
         if ((intent?.action == START_LAB && BuildConfig.DEBUG) || saved) {
             val endpoint = if (intent?.action == START_SAVED) intent.getStringExtra(ENDPOINT) else null
@@ -70,13 +74,15 @@ class NetodeVpnService : VpnService() {
                 (intent?.action == START_SAVED && (endpoint.isNullOrEmpty() || endpoint.length > 64)) || prepare(this) != null ||
                 (saved && !CoreRuntime.configured())) {
                 CoreStatus.error = "NO_PROFILE_OR_CONSENT"
+                stopRecoveryService()
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
-            showNotification()
+            VpnNotification.show(this)
             main.removeCallbacksAndMessages(null)
             retryAttempt = 0
             recoveryAllowed = saved
+            if (!saved) stopRecoveryService()
             filesDir.resolve("lab/engine-error.json").delete()
             val ticket = generation.incrementAndGet()
             CoreStatus.error = null
@@ -85,11 +91,12 @@ class NetodeVpnService : VpnService() {
             val nodeDns = !saved && intent?.getBooleanExtra(TEST_DNS, false) == true
             val diagnostics = !saved && intent?.getBooleanExtra(TEST_DIAGNOSTICS, false) == true
             val systemStart = intent != null && (intent.action == SERVICE_INTERFACE || intent.action == null)
-            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint, restoring, systemStart) }
+            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint, restoring, systemStart, guardedRestore) }
             return if (saved) START_STICKY else START_NOT_STICKY
         } else if (intent?.action == STOP) {
             val ticket = generation.incrementAndGet()
             recoveryAllowed = false
+            stopRecoveryService()
             main.removeCallbacksAndMessages(null)
             CoreStatus.phase = "STOPPING"
             CoreStatus.savedStartPending = false
@@ -109,13 +116,15 @@ class NetodeVpnService : VpnService() {
     }
 
     private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean,
-        savedEndpoint: String? = null, restoring: Boolean = false, systemStart: Boolean = false) {
+        savedEndpoint: String? = null, restoring: Boolean = false, systemStart: Boolean = false,
+        requireRecoveryIntent: Boolean = false) {
         if (generation.get() != ticket) { profile.fill(0); return }
         var stage = "COMPOSE"
         var endpoint = savedEndpoint
         try {
             closeEngine()
-            if (restoring) endpoint = CoreRuntime.recoveryEndpoint(systemStart || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn))
+            if (restoring) endpoint = CoreRuntime.recoveryEndpoint(!requireRecoveryIntent &&
+                (systemStart || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn)))
             if (endpoint == null) CoreRuntime.disableRecovery()
             var config = if (endpoint != null) CoreRuntime.prepareStart(endpoint!!) { generation.get() != ticket }.first else Netapi.composeLabProfile(profile)
             if (generation.get() != ticket) { closeEngine(); return }
@@ -139,6 +148,11 @@ class NetodeVpnService : VpnService() {
             Libbox.setup(setup)
             stage = "VALIDATE"
             Libbox.checkConfig(config)
+            // Protect the UID while waiting for a physical network as well.
+            // Trust/cache/config validation must precede arming the guardian.
+            if (endpoint != null) main.post { if (generation.get() == ticket && recoveryAllowed) {
+                armRecoveryService()
+            } }
             val p = AndroidPlatform(this)
             platform = p
             stage = "PREPARE_NETWORK"
@@ -184,6 +198,7 @@ class NetodeVpnService : VpnService() {
             CoreStatus.phase = "CONNECTED"
             main.post { if (generation.get() == ticket && endpoint != null) {
                 retryAttempt = 0
+                armRecoveryService()
                 monitorCache(ticket)
             } }
         } catch (failure: Exception) {
@@ -204,6 +219,7 @@ class NetodeVpnService : VpnService() {
                         } }, delay)
                     } else {
                         recoveryAllowed = false
+                        stopRecoveryService()
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
                     }
@@ -238,6 +254,7 @@ class NetodeVpnService : VpnService() {
     internal fun cancelRecovery() {
         generation.incrementAndGet()
         recoveryAllowed = false
+        stopRecoveryService()
         main.removeCallbacksAndMessages(null)
     }
 
@@ -284,16 +301,11 @@ class NetodeVpnService : VpnService() {
         }
     }
 
-    private fun showNotification() {
-        val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Подключение", NotificationManager.IMPORTANCE_LOW))
-        val notification = Notification.Builder(this, CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle("Сетевое подключение")
-            .setContentText("Техническая проверка")
-            .setOngoing(true).build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(NOTIFICATION_ID, notification)
+    private fun stopRecoveryService() { stopService(Intent(this, VpnRecoveryService::class.java)) }
+
+    private fun armRecoveryService() {
+        try { startForegroundService(Intent(this, VpnRecoveryService::class.java)) }
+        catch (_: RuntimeException) { CoreStatus.error = "RECOVERY_GUARD_UNAVAILABLE" }
     }
 
     private fun requestStop() { startService(Intent(this, NetodeVpnService::class.java).setAction(STOP)) }

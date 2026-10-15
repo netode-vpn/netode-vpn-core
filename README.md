@@ -25,6 +25,15 @@ production trust/session scope is configured. System lockdown requires user sett
 and separate device acceptance; sticky restart alone does not prevent direct traffic.
 No production user credentials are included.
 
+Android cached recovery uses a private foreground `:recovery` service that
+binds the `:vpn` VPN service. It prevents the Android 10 UID-idle gap from
+cancelling a queued sticky restart after owner death. It does not open keys or
+the journal and has no network or polling timer; saved-intent restore revalidates
+the cache in `:vpn`. The shared UID is not an additional data security boundary.
+Stop/revocation/fatal startup disarm it. Both services share the connection
+notification. Controlled idle/crash and offline cancellation were tested on
+Android 10; long natural idle and other OEM/API versions still need acceptance.
+
 DEBUG now has a private Android P-256 Keystore identity, an encrypted durable
 login/refresh journal and one session actor in :vpn. Typed mobile requests use
 DPoP on each attempt through the same root-authorized, node-only TLS transport.

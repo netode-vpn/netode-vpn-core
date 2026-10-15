@@ -20,5 +20,9 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn" />
         </service>
         <service android:name=".ControlService" android:process=":vpn" android:exported="false" />
+        <service android:name=".VpnRecoveryService" android:process=":recovery"
+            android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn recovery" />
+        </service>
     </application>
 </manifest>
