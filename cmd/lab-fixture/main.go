@@ -12,6 +12,8 @@ import (
 	"netode.local/netcore/common/trust"
 	"netode.local/netcore/internal/labfixture"
 	"os"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -24,6 +26,8 @@ func main() {
 	apiPolicy := flag.String("api-policy", "", "public lab API policy file")
 	stagingPublic := flag.String("staging-public", "", "public staging signer descriptor, DEBUG roots only")
 	backendPublic := flag.String("backend-public", "", "public backend profile-policy.json, DEBUG roots only")
+	previousBackendPublic := flag.String("previous-backend-public", "", "retain previous backend authority during an explicit DEBUG transition")
+	revokeBackendKID := flag.String("revoke-backend-kid", "", "revoke a retired backend profile signer after installing its replacement")
 	bootstrapSeq := flag.Uint64("bootstrap-sequence", 10, "laboratory bootstrap sequence")
 	flag.Parse()
 	if *rootOnly {
@@ -75,11 +79,18 @@ func main() {
 		}
 		extras = append(extras, trust.Role{KeyID: kid, Kind: "profile", Epoch: epoch, MaxSequence: maxSeq, PublicKey: public, NotBefore: now.Unix() - 60, NotAfter: now.Unix() + 7*86400})
 	}
-	if *backendPublic != "" {
+	backendKID := regexp.MustCompile(`^mobile-profile-v[1-9][0-9]{0,8}$`)
+	if *previousBackendPublic != "" && *backendPublic == "" {
+		panic("replacement backend policy required")
+	}
+	for _, backendPath := range []string{*previousBackendPublic, *backendPublic} {
+		if backendPath == "" {
+			continue
+		}
 		if *apiPolicy == "" {
 			panic("backend requires root-authorized API policy")
 		}
-		raw, e := os.ReadFile(*backendPublic)
+		raw, e := os.ReadFile(backendPath)
 		var policy struct {
 			KID       string `json:"kid"`
 			Epoch     uint64 `json:"epoch"`
@@ -92,7 +103,7 @@ func main() {
 			panic("backend public policy invalid")
 		}
 		key, e := base64.RawURLEncoding.Strict().DecodeString(policy.Public)
-		if e != nil || len(key) != 32 || policy.KID != "mobile-profile-v1" || policy.Epoch != 1 || policy.MaxSeq != 1000000 || policy.NotBefore < 0 || policy.NotBefore > now.Unix() || policy.NotAfter <= now.Unix() || policy.NotAfter > now.Unix()+89*86400 {
+		if e != nil || len(key) != 32 || !backendKID.MatchString(policy.KID) || policy.Epoch < 1 || policy.Epoch > envelope.MaxSequence || policy.MaxSeq != 1000000 || policy.NotBefore < 0 || policy.NotBefore > now.Unix() || policy.NotAfter <= now.Unix() || policy.NotAfter > now.Unix()+89*86400 {
 			panic("backend signer authority invalid")
 		}
 		extras = append(extras, trust.Role{KeyID: policy.KID, Kind: "profile", Epoch: policy.Epoch, MaxSequence: policy.MaxSeq, PublicKey: policy.Public, NotBefore: max(policy.NotBefore, now.Unix()-60), NotAfter: policy.NotAfter})
@@ -127,7 +138,16 @@ func main() {
 		if err != nil {
 			panic("API identity policy invalid")
 		}
-		delegation := labfixture.DelegationWithAPIAndRoles(now, *version, []string{}, digest, extras)
+		revoked := []string{}
+		if *revokeBackendKID != "" {
+			for _, kid := range strings.Split(*revokeBackendKID, ",") {
+				if !backendKID.MatchString(kid) {
+					panic("invalid retired backend key")
+				}
+				revoked = append(revoked, kid)
+			}
+		}
+		delegation := labfixture.DelegationWithAPIAndRoles(now, *version, revoked, digest, extras)
 		if _, _, err := trust.Verify(delegation, labfixture.Root(), now); err != nil {
 			panic("generated authority invalid")
 		}
