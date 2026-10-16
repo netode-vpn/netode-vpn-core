@@ -47,6 +47,9 @@ func NewProductionMobileSession(state, request, pinnedRoot, cacheScope, sessionS
 	return newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock, thumb, platform, "production")
 }
 func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, clock []byte, thumb string, platform MobilePlatform, realm string) (*MobileSession, error) {
+	// The supplied clock sample precedes JNI entry. Include platform certificate
+	// loading in elapsed validation time, which can be slow on older Android devices.
+	created := time.Now()
 	if platform == nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
@@ -88,7 +91,6 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &MobileSession{ctx: ctx, cancel: cancel, request: r, platform: platform, thumb: thumb, now: now, state: append([]byte(nil), state...)}
-	created := time.Now()
 	s.client = fetch.Client{MobileRealm: realm, Nodes: nodes, Edges: m.Edges, Roots: roots, Dial: func(ctx context.Context, n profile.Endpoint, target string) (net.Conn, error) {
 		return dialNode(ctx, n, target, platform)
 	}, Validate: func(body []byte, _ profile.Endpoint) error {
