@@ -4,12 +4,64 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/trust"
 	"netode.local/netcore/internal/labfixture"
 	"testing"
 )
+
+func TestAPIIdentityExpansionPreservesPaidProfileAndRequiresRootAuthorization(t *testing.T) {
+	state, _, sample := install(t)
+	var original State
+	if err := json.Unmarshal(state, &original); err != nil {
+		t.Fatal(err)
+	}
+	originalProfile, _ := json.Marshal(original.Profile)
+	profileCheckpoint, _ := checkpoint(original, envelope.Profile, labfixture.Scope())
+	var manifest fetch.Manifest
+	for step, count := range []int{1, 2, 8} {
+		manifest = fetch.Manifest{V: 1}
+		for i := 0; i < count; i++ {
+			manifest.Edges = append(manifest.Edges, fetch.Edge{ID: fmt.Sprintf("api-%d", i), ServerName: fmt.Sprintf("api-%d.netode.test", i), Addresses: []string{"192.0.2.30"}, Pins: []string{base64.RawURLEncoding.EncodeToString(make([]byte, 32))}})
+		}
+		request := labfixture.Request("bootstrap", "install_bootstrap", map[string]any{"envelope": json.RawMessage(labfixture.Bootstrap(testTime, uint64(10+step), manifest))})
+		if _, err := Apply(state, request, labfixture.Root(), labfixture.Scope(), sample); !errors.Is(err, trust.ErrTrust) {
+			t.Fatal("new identities accepted without root authorization", count, err)
+		}
+		digest, err := fetch.IdentityDigest(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authorize := labfixture.Request("trust", "install_trust", map[string]any{"envelope": json.RawMessage(labfixture.DelegationWithAPI(testTime, uint64(2+step), nil, digest))})
+		authorized, err := Apply(state, authorize, labfixture.Root(), labfixture.Scope(), sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := Apply(authorized.State, request, labfixture.Root(), labfixture.Scope(), sample)
+		if err != nil {
+			t.Fatal("authorized expansion failed", count, err)
+		}
+		state = updated.State
+		_, prepared, err := PrepareFetch(state, labfixture.Root(), labfixture.Scope(), sample)
+		if err != nil || len(prepared.Edges) != count {
+			t.Fatal("expanded policy unavailable", count, err)
+		}
+		var saved State
+		_ = json.Unmarshal(state, &saved)
+		paidProfile, _ := json.Marshal(saved.Profile)
+		paidCheckpoint, _ := checkpoint(saved, envelope.Profile, labfixture.Scope())
+		if string(paidProfile) != string(originalProfile) || paidCheckpoint != profileCheckpoint {
+			t.Fatal("API expansion changed paid profile or rollback checkpoint")
+		}
+	}
+	manifest.Edges = append(manifest.Edges, fetch.Edge{ID: "api-8", ServerName: "api-8.netode.test", Addresses: []string{"192.0.2.30"}, Pins: manifest.Edges[0].Pins})
+	request := labfixture.Request("overflow", "install_bootstrap", map[string]any{"envelope": json.RawMessage(labfixture.Bootstrap(testTime, 13, manifest))})
+	if _, err := Apply(state, request, labfixture.Root(), labfixture.Scope(), sample); !errors.Is(err, fetch.ErrPolicy) {
+		t.Fatal("ninth API identity accepted", err)
+	}
+}
 
 func TestBootstrapHasSeparateAtomicRollbackScope(t *testing.T) {
 	state, _, sample := install(t)
