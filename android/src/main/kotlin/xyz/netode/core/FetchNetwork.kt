@@ -10,7 +10,7 @@ import xyz.netode.netapi.FetchPlatform
 import java.io.IOException
 import java.security.KeyStore
 
-/** Binds only node sockets. Without our TUN it respects an existing other VPN. */
+/** Binds authorized node/API sockets. Without our TUN it respects another VPN. */
 internal class FetchNetwork(private val context: Context) : FetchPlatform {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     override fun protectNode(fd: Int) {

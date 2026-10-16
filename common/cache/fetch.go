@@ -2,6 +2,7 @@ package cache
 
 import (
 	"encoding/json"
+	"errors"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
@@ -56,6 +57,17 @@ func cachedBootstrap(s State, roots map[uint64]trust.Root, n int64) (fetch.Manif
 
 // PrepareFetch is private worker input, never an IPC response. It does not arm TUN recovery.
 func PrepareFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sample) ([]profile.Endpoint, fetch.Manifest, error) {
+	return prepareFetch(raw, pin, scope, sample, false)
+}
+
+// PrepareMobileFetch permits cold authentication from trusted bootstrap metadata.
+// Unusable paid access is never extended; only verified, currently usable nodes
+// become fallback transports. This read does not mutate any cache or checkpoint.
+func PrepareMobileFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sample) ([]profile.Endpoint, fetch.Manifest, error) {
+	return prepareFetch(raw, pin, scope, sample, true)
+}
+
+func prepareFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sample, bootstrapOnly bool) ([]profile.Endpoint, fetch.Manifest, error) {
 	s, roots, err := read(raw, pin)
 	if err != nil {
 		return nil, fetch.Manifest{}, err
@@ -64,12 +76,24 @@ func PrepareFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sampl
 	if err != nil {
 		return nil, fetch.Manifest{}, err
 	}
-	b, err := cached(s, roots, scope, n)
-	if err != nil {
-		return nil, fetch.Manifest{}, err
-	}
 	m, err := cachedBootstrap(s, roots, n)
 	if err != nil {
+		return nil, m, err
+	}
+	b, err := cached(s, roots, scope, n)
+	if err != nil {
+		if bootstrapOnly {
+			if errors.Is(err, ErrMissing) {
+				return nil, m, nil
+			}
+			if errors.Is(err, trust.ErrTrust) || errors.Is(err, envelope.ErrTime) {
+				// Recovery after revocation still requires an authentic historical
+				// profile. Corrupt state/signatures remain fatal.
+				if _, verifyErr := verifiedCached(s, roots, scope, n); verifyErr == nil {
+					return nil, m, nil
+				}
+			}
+		}
 		return nil, m, err
 	}
 	nodes := append([]profile.Endpoint{}, b.Endpoints...)

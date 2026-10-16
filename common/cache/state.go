@@ -308,7 +308,7 @@ func checkpoint(s State, kind string, scope envelope.Scope) (envelope.Checkpoint
 	}
 	return envelope.Checkpoint{}, -1
 }
-func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
+func verifiedCached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
 	if s.Profile == nil {
 		return profile.Bundle{}, ErrMissing
 	}
@@ -325,6 +325,13 @@ func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64)
 	if cp != o.Checkpoint() || saved.FreshAt != saved.At || saved.At <= 0 || saved.At > n {
 		return b, ErrState
 	}
+	return b, nil
+}
+func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
+	b, e := verifiedCached(s, roots, scope, n)
+	if e != nil {
+		return b, e
+	}
 	if s.Delegation == nil {
 		return b, ErrState
 	}
@@ -337,7 +344,7 @@ func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64)
 			KeyID string `json:"keyid"`
 		} `json:"signatures"`
 	}
-	_ = json.Unmarshal(saved.Raw, &signed)
+	_ = json.Unmarshal(s.Profile.Raw, &signed)
 	for _, id := range latest.Revoked {
 		if id == signed.Signatures[0].KeyID {
 			return b, trust.ErrTrust

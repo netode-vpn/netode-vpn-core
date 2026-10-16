@@ -137,7 +137,8 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	result := Result{Code: "FETCH_POLICY_REJECTED", Attempts: []Attempt{}}
 	raw, _ := json.Marshal(r)
 	defer clear(raw)
-	if _, e := ParseMobile(raw); e != nil || sign == nil || c.Dial == nil || c.Roots == nil || c.Validate == nil || len(c.Nodes) < 1 || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 {
+	direct := c.MobileRealm == "production" && c.DirectDial != nil
+	if _, e := ParseMobile(raw); e != nil || sign == nil || (!direct && len(c.Nodes) == 0) || (len(c.Nodes) > 0 && c.Dial == nil) || c.Roots == nil || c.Validate == nil || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 {
 		return result
 	}
 	for _, n := range c.Nodes {
@@ -161,7 +162,12 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	defer cancel()
 	result.Code = "FETCH_UNAVAILABLE"
 	count := 0
-	for _, node := range c.Nodes {
+	nodes := append([]profile.Endpoint(nil), c.Nodes...)
+	if direct {
+		// An internal empty endpoint represents direct HTTPS, never a supplied VPN node.
+		nodes = append([]profile.Endpoint{{}}, nodes...)
+	}
+	for _, node := range nodes {
 		for ai := 0; ai < 4; ai++ {
 			for _, edge := range c.Edges {
 				if ai >= len(edge.Addresses) {

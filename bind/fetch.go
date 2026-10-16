@@ -25,7 +25,8 @@ import (
 	"time"
 )
 
-// Only the external node socket is protected/bound by Android. API IPs never dial locally.
+// Android protects/binds external sockets. Legacy reads use VPN nodes; the
+// production mobile session also permits root-authorized direct API sockets.
 type FetchPlatform interface {
 	ProtectNode(fd int32) error
 	Certificates() string

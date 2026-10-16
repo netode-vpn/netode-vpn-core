@@ -35,10 +35,13 @@ type Result struct {
 type Client struct {
 	MobileRealm string // Explicit session-owner policy; never inferred from response tokens.
 	Dial        Dial
-	Roots       *x509.CertPool
-	Nodes       []profile.Endpoint
-	Edges       []Edge
-	Validate    func([]byte, profile.Endpoint) error
+	// DirectDial is available only to the explicitly selected production mobile realm.
+	// Its targets still come exclusively from the root-authorized API manifest.
+	DirectDial func(context.Context, string) (net.Conn, error)
+	Roots      *x509.CertPool
+	Nodes      []profile.Endpoint
+	Edges      []Edge
+	Validate   func([]byte, profile.Endpoint) error
 }
 
 // Sequential, bounded failover for reads only. No refresh or payment retries.
@@ -137,7 +140,15 @@ func (c Client) transport(ctx context.Context, node profile.Endpoint, edge Edge,
 		if network != "tcp" || address != net.JoinHostPort(edge.ServerName, "443") {
 			return nil, ErrPolicy
 		}
-		conn, err := c.Dial(ctx, node, net.JoinHostPort(ip, "443"))
+		var conn net.Conn
+		var err error
+		if node.ID == "" && c.MobileRealm == "production" && c.DirectDial != nil {
+			conn, err = c.DirectDial(ctx, net.JoinHostPort(ip, "443"))
+		} else if c.Dial != nil {
+			conn, err = c.Dial(ctx, node, net.JoinHostPort(ip, "443"))
+		} else {
+			return nil, ErrPolicy
+		}
 		if err != nil {
 			return nil, err
 		}

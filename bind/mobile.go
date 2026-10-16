@@ -14,6 +14,7 @@ import (
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -66,7 +67,11 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	if envelope.DecodeStrict(sessionScope, &expected) != nil || expected.DeviceKeyThumbprint != thumb || expected.ProfileVariant != "singbox-v1" {
 		return nil, errors.New("INVALID_CONTEXT")
 	}
-	nodes, m, e := cache.PrepareFetch(state, root, scope, sample)
+	prepare := cache.PrepareFetch
+	if realm == "production" {
+		prepare = cache.PrepareMobileFetch
+	}
+	nodes, m, e := prepare(state, root, scope, sample)
 	if e != nil {
 		return nil, errors.New(cache.Code(e))
 	}
@@ -111,6 +116,25 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 		_, e := parse(body, thumb, now+int64(time.Since(created).Seconds()))
 		return e
 	}}
+	if realm == "production" {
+		s.client.DirectDial = func(ctx context.Context, target string) (net.Conn, error) {
+			ip, port, err := net.SplitHostPort(target)
+			if err != nil || port != "443" || !fetch.PublicIP(ip) {
+				return nil, fetch.ErrPolicy
+			}
+			dialer := net.Dialer{ControlContext: func(ctx context.Context, _ string, _ string, raw syscall.RawConn) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var protectErr error
+				if err := raw.Control(func(fd uintptr) { protectErr = platform.ProtectNode(int32(fd)) }); err != nil {
+					return err
+				}
+				return protectErr
+			}}
+			return dialer.DialContext(ctx, "tcp", target)
+		}
+	}
 	return s, nil
 }
 func (s *MobileSession) Cancel() {
@@ -124,6 +148,7 @@ func (s *MobileSession) Cancel() {
 		s.platform = nil
 		s.client.Nodes = nil
 		s.client.Dial = nil
+		s.client.DirectDial = nil
 		s.client.Validate = nil
 	}
 }
