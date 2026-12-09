@@ -33,6 +33,17 @@ internal object CoreClassicImport {
         store = CoreSecureStore(context, context.noBackupFilesDir.resolve("core/classic-subscription.bin"),
             alias = "netode-classic-subscription-v1", domainLabel = "netode-classic-subscription",
             tag = { MessageDigest.getInstance("SHA-256").digest("netode-classic-subscription-v1".toByteArray()) })
+        runCatching {
+            val data = readData()
+            val activeId = data.activeProfileId.takeIf { it.isNotEmpty() && data.profiles.has(it) }
+                ?: data.profiles.keys().asSequence().firstOrNull().orEmpty()
+            if (activeId.isNotEmpty() && CoreStatus.activeProfileKind == "none") {
+                val title = data.profiles.optJSONObject(activeId)?.optJSONObject("summary")?.optString("title", "").orEmpty()
+                CoreStatus.activeProfileKind = "classic"
+                CoreStatus.activeProfileId = activeId
+                CoreStatus.activeProfileTitle = title
+            }
+        }
     }
 
     private fun readData(): StoreData = runBlocking {
@@ -204,6 +215,11 @@ internal object CoreClassicImport {
             data.activeServerIndex = 0
             saveData(data)
         }
+        if (data.activeProfileId == targetId) {
+            CoreStatus.activeProfileKind = "classic"
+            CoreStatus.activeProfileId = targetId
+            CoreStatus.activeProfileTitle = result.optString("title", "")
+        }
         result
     }
 
@@ -217,6 +233,9 @@ internal object CoreClassicImport {
         saved.put("title_override", title)
         val summary = saved.getJSONObject("summary").put("title", title)
         saveData(data)
+        if (CoreStatus.activeProfileKind == "classic" && CoreStatus.activeProfileId == id) {
+            CoreStatus.activeProfileTitle = title
+        }
         summary
     }
 
@@ -229,6 +248,18 @@ internal object CoreClassicImport {
             data.recoveryDesired = false
         }
         saveData(data)
+        if (CoreStatus.activeProfileKind == "classic" && CoreStatus.activeProfileId == id) {
+            val nextId = data.activeProfileId
+            if (nextId.isNotEmpty() && data.profiles.has(nextId)) {
+                CoreStatus.activeProfileId = nextId
+                CoreStatus.activeProfileTitle = data.profiles.optJSONObject(nextId)
+                    ?.optJSONObject("summary")?.optString("title", "").orEmpty()
+            } else {
+                CoreStatus.activeProfileKind = "none"
+                CoreStatus.activeProfileId = ""
+                CoreStatus.activeProfileTitle = ""
+            }
+        }
         JSONObject()
     }
 
