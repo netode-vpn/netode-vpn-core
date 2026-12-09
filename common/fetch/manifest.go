@@ -194,6 +194,7 @@ type Params struct {
 	Idempotency  string          `json:"idempotency_key,omitempty"`
 	Report       json.RawMessage `json:"report,omitempty"`
 	Ticket       json.RawMessage `json:"ticket,omitempty"`
+	Telemetry    json.RawMessage `json:"telemetry,omitempty"`
 	UpdateTarget json.RawMessage `json:"target,omitempty"`
 	UpdateSHA256 string          `json:"sha256,omitempty"`
 }
@@ -209,6 +210,8 @@ func (p Params) publicWritePath() string {
 		return DiagnosticReportPath
 	case "anonymous_support":
 		return AnonymousSupportPath
+	case "reachability_telemetry":
+		return ReachabilityTelemetryPath
 	default:
 		return ""
 	}
@@ -229,6 +232,13 @@ func ParseParams(raw []byte) (Params, error) {
 	if p.Operation == "anonymous_support" {
 		if envelope.ExactMembers(raw, "operation", "bearer", "idempotency_key", "ticket") != nil ||
 			p.Bearer != "" || !validAnonymousSupport(p.Ticket, p.Idempotency) {
+			return p, ErrPolicy
+		}
+		return p, nil
+	}
+	if p.Operation == "reachability_telemetry" {
+		if envelope.ExactMembers(raw, "operation", "bearer", "telemetry") != nil ||
+			p.Bearer != "" || !validReachabilityTelemetry(p.Telemetry) {
 			return p, ErrPolicy
 		}
 		return p, nil

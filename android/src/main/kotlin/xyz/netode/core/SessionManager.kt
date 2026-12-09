@@ -30,6 +30,8 @@ internal class SessionManager(context: Context, val file: File, alias: String,
     private val stopVpnBeforeLogout: suspend (() -> Boolean) -> Unit = {}) {
     private val lock=Mutex()
     private var deviceSnapshot: Pair<String, JSONObject>? = null
+    private var transactionsSnapshot: Pair<String, JSONObject>? = null
+    private var referralSnapshot: Pair<String, JSONObject>? = null
     private var recoveredSelection=false
     private var billingBinding=""
     private var billingPreview=JSONObject()
@@ -661,6 +663,8 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             s.remove("trial")
             s.put("tokens",JSONObject.NULL).put("pending",JSONObject.NULL).put("reauth",true);save(s)
             deviceSnapshot = null
+            transactionsSnapshot = null
+            referralSnapshot = null
             billingBinding = ""
             billingPreview = JSONObject()
             runCatching {subscriptionCache.clear()};runCatching {inventoryCache.clear()};runCatching {emailStore.clear()}
@@ -1315,6 +1319,8 @@ internal class SessionManager(context: Context, val file: File, alias: String,
     private suspend fun finishAccountClosure(account: String): Boolean {
         closureApproval = null
         deviceSnapshot = null
+        transactionsSnapshot = null
+        referralSnapshot = null
         billingBinding = ""
         billingPreview = JSONObject()
         trialBinding = ""
@@ -1377,6 +1383,149 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             ?.takeUnless { state.getBoolean("reauth") || !state.isNull("guest") }
         deviceSnapshot?.takeIf { it.first == active }?.second ?: JSONObject()
     } }
+
+    fun transactions(cancelled: () -> Boolean): String = runBlocking { lock.withLock {
+        val state = read()
+        val tokens = productionAccountTokens(state)
+        check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+        check(!cancelled()) { "SESSION_CANCELLED" }
+        if (tokens.getLong("expires") <= now() + 30) return@withLock "SESSION_REFRESH_REQUIRED"
+        val request = JSONObject().put("operation", "transactions")
+            .put("_realm", "production").put("access", tokens.getString("access"))
+            .put("refresh", "").put("grant", "").put("subscription_id", "").put("idempotency_key", "")
+        val response = wire.execute(request, identity)
+        check(!cancelled()) { "SESSION_CANCELLED" }
+        val code = response.getString("code")
+        if (code == "OK") {
+            val body = android.util.Base64.decode(response.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val snapshot = JSONObject(String(body, Charsets.UTF_8))
+                check(commit()) { "SESSION_CANCELLED" }
+                transactionsSnapshot = tokens.getString("session") to snapshot
+            } finally { body.fill(0) }
+        }
+        code
+    } }
+
+    fun transactionsStatus(): JSONObject = runBlocking { lock.withLock {
+        val state = read()
+        val active = state.optJSONObject("tokens")?.optString("session")
+            ?.takeUnless { state.getBoolean("reauth") || !state.isNull("guest") }
+        transactionsSnapshot?.takeIf { it.first == active }?.second ?: JSONObject()
+    } }
+
+    fun referral(cancelled: () -> Boolean): String = runBlocking { lock.withLock {
+        val state = read()
+        val tokens = productionAccountTokens(state)
+        check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+        check(!cancelled()) { "SESSION_CANCELLED" }
+        if (tokens.getLong("expires") <= now() + 30) return@withLock "SESSION_REFRESH_REQUIRED"
+        val infoReq = JSONObject().put("operation", "referral_info")
+            .put("_realm", "production").put("access", tokens.getString("access"))
+            .put("refresh", "").put("grant", "").put("subscription_id", "").put("idempotency_key", "")
+        val infoRes = wire.execute(infoReq, identity)
+        check(!cancelled()) { "SESSION_CANCELLED" }
+        val infoCode = infoRes.getString("code")
+        if (infoCode != "OK") return@withLock infoCode
+        val infoBody = android.util.Base64.decode(infoRes.getString("body"), android.util.Base64.NO_WRAP)
+        val infoJson = try { JSONObject(String(infoBody, Charsets.UTF_8)) } finally { infoBody.fill(0) }
+
+        val listReq = JSONObject().put("operation", "referral_list")
+            .put("_realm", "production").put("access", tokens.getString("access"))
+            .put("refresh", "").put("grant", "").put("subscription_id", "").put("idempotency_key", "")
+        val listRes = wire.execute(listReq, identity)
+        check(!cancelled()) { "SESSION_CANCELLED" }
+        val combined = JSONObject().put("info", infoJson)
+        if (listRes.getString("code") == "OK") {
+            val listBody = android.util.Base64.decode(listRes.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val listJson = JSONObject(String(listBody, Charsets.UTF_8))
+                combined.put("referrals", listJson.optJSONArray("referrals") ?: org.json.JSONArray())
+                combined.put("truncated", listJson.optBoolean("truncated", false))
+            } finally { listBody.fill(0) }
+        } else {
+            combined.put("referrals", org.json.JSONArray()).put("truncated", false)
+        }
+        check(commit()) { "SESSION_CANCELLED" }
+        referralSnapshot = tokens.getString("session") to combined
+        "OK"
+    } }
+
+    fun referralStatus(): JSONObject = runBlocking { lock.withLock {
+        val state = read()
+        val active = state.optJSONObject("tokens")?.optString("session")
+            ?.takeUnless { state.getBoolean("reauth") || !state.isNull("guest") }
+        referralSnapshot?.takeIf { it.first == active }?.second ?: JSONObject()
+    } }
+
+    fun v1SignedPost(operation: String, params: JSONObject, cancelled: () -> Boolean): Pair<String, JSONObject?> =
+        runBlocking { lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 30) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", operation)
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "")
+                .put("subscription_id", params.optString("subscription_id", ""))
+                .put("idempotency_key", params.optString("idempotency_key", ""))
+            when (operation) {
+                "balance_pay" -> request
+                    .put("plan_id", params.getString("plan_id"))
+                    .put("catalog_revision", params.getString("catalog_revision"))
+                "balance_topup_link" -> request
+                    .put("amount_minor", params.getLong("amount_minor"))
+                    .put("currency", params.getString("currency"))
+                    .put("payment_method", params.getString("payment_method"))
+                "billing_upgrade" -> request
+                    .put("plan_id", params.getString("plan_id"))
+                "account_settings" -> request
+                    .put("currency", params.getString("preferred_currency"))
+                "reset_subscription_link" -> request
+                    .put("confirm", params.getBoolean("confirm"))
+                else -> error("INVALID_REQUEST")
+            }
+            val response = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = response.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(response.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                "OK" to JSONObject(String(body, Charsets.UTF_8))
+            } finally { body.fill(0); response.remove("body") }
+        } }
+
+    fun consultantChat(params: JSONObject, cancelled: () -> Boolean): Pair<String, JSONObject?> =
+        runBlocking { lock.withLock {
+            val state = read()
+            val tokens = state.optJSONObject("tokens")?.takeIf {
+                !state.getBoolean("reauth") && state.isNull("guest") && it.optString("realm") == "production"
+            }
+            val access = if (tokens != null && tokens.getLong("expires") > now() + 30) {
+                tokens.getString("access")
+            } else {
+                ""
+            }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val sessionId = params.optString("session_id", "").ifEmpty {
+                "mob_${secret().take(16)}"
+            }
+            val request = JSONObject().put("operation", "consultant_chat")
+                .put("_realm", "production").put("access", access)
+                .put("refresh", "").put("grant", "").put("subscription_id", "").put("idempotency_key", "")
+                .put("session_id", sessionId)
+                .put("message", params.getString("message"))
+                .put("lang", params.getString("lang"))
+            val response = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = response.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(response.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                "OK" to JSONObject(String(body, Charsets.UTF_8)).put("session_id", sessionId)
+            } finally { body.fill(0); response.remove("body") }
+        } }
 
     fun guestSubscriptionStatus(): JSONObject = runBlocking { lock.withLock {
         val guest = read().optJSONObject("guest") ?: return@withLock JSONObject()

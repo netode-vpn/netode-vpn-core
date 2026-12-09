@@ -16,7 +16,7 @@ import java.util.concurrent.RejectedExecutionException
 /** Bounded jobs, one UID, typed wire operations. Caller retains its service binding. */
 internal object CoreFetch {
     private val updateOperations = setOf("app_update_manifest", "app_update_apk")
-    private val publicOperations = setOf("api_health", "registration_caps", "diagnostic_report", "anonymous_support", "app_update_policy") + updateOperations
+    private val publicOperations = setOf("api_health", "registration_caps", "diagnostic_report", "anonymous_support", "app_update_policy", "reachability_telemetry") + updateOperations
     private class Job(var session: FetchSession?, val operation: String) {
         var metadata: xyz.netode.netapi.MetadataSession?=null
         var state = "RUNNING"

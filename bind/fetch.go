@@ -127,6 +127,7 @@ func (s *FetchSession) Cancel() {
 		s.params.Bearer = ""
 		clear(s.params.Report)
 		clear(s.params.Ticket)
+		clear(s.params.Telemetry)
 		s.client.Nodes = nil
 	}
 }
@@ -159,6 +160,7 @@ func (s *FetchSession) Run() ([]byte, error) {
 	s.params.Bearer = ""
 	clear(s.params.Report)
 	clear(s.params.Ticket)
+	clear(s.params.Telemetry)
 	s.client.Nodes = nil
 	return encoded, err
 }
@@ -192,6 +194,8 @@ func (s *FetchSession) validate(body []byte, node profile.Endpoint) error {
 	switch s.params.Operation {
 	case "diagnostic_report", "anonymous_support":
 		return fetch.ValidateDiagnosticReceipt(body, s.params.Idempotency)
+	case "reachability_telemetry":
+		return fetch.ValidateReachabilityTelemetryReceipt(body)
 	case "registration_caps":
 		var caps struct {
 			V       int   `json:"v"`

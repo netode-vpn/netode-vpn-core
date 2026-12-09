@@ -264,6 +264,9 @@ func (c Client) attemptTracked(ctx context.Context, p Params, path string, node 
 	} else if p.Operation == "anonymous_support" {
 		method = http.MethodPost
 		bodyReader = bytes.NewReader(p.Ticket)
+	} else if p.Operation == "reachability_telemetry" {
+		method = http.MethodPost
+		bodyReader = bytes.NewReader(p.Telemetry)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+edge.ServerName+path, bodyReader)
 	if err != nil {
@@ -274,8 +277,11 @@ func (c Client) attemptTracked(ctx context.Context, p Params, path string, node 
 	if p.publicWritePath() != "" {
 		req.GetBody = nil
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", p.Idempotency)
+		if p.Idempotency != "" {
+			req.Header.Set("Idempotency-Key", p.Idempotency)
+		}
 	}
+	// Strictly ZERO Authorization / DPoP headers on reachability_telemetry (D23).
 	if p.Operation == "profile" {
 		req.Header.Set("Authorization", "Bearer "+p.Bearer)
 	}

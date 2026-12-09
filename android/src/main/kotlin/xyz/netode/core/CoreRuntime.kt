@@ -225,6 +225,48 @@ internal object CoreRuntime {
         }
         return result.getString("config") to result.getString("node")
     }
+
+    fun composeProfileNeutralConfig(
+        endpoint: String,
+        mtu: Int,
+        allowLan: Boolean,
+        strictMode: Boolean,
+        customRulesJson: ByteArray,
+        ruDirect: Boolean,
+        cancelled: () -> Boolean = { false },
+    ): ByteArray = runBlocking {
+        lock.withLock {
+            check(configured()) { "TRUST_UNCONFIGURED" }
+            check(!cancelled()) { "START_CANCELLED" }
+            // Record recovery intent atomically in encrypted state (matching singbox prepareStart).
+            var updatedState: ByteArray? = null
+            store!!.update { old ->
+                check(!cancelled()) { "START_CANCELLED" }
+                val next = transition(old, startRequest(endpoint))
+                val stateBytes = next.getJSONObject("state").toString().toByteArray(Charsets.UTF_8)
+                updatedState = stateBytes.copyOf()
+                stateBytes
+            }.fill(0)
+            val raw = checkNotNull(updatedState)
+            try {
+                check(!cancelled()) { "START_CANCELLED" }
+                Netapi.composeProfileNeutralConfig(
+                    raw,
+                    pinnedRoot(),
+                    scope(raw),
+                    clock(),
+                    endpoint,
+                    mtu,
+                    allowLan,
+                    strictMode,
+                    customRulesJson,
+                    ruDirect,
+                )
+            } finally {
+                raw.fill(0)
+            }
+        }
+    }
     fun profileStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "service-profile")
         .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray())
         .getJSONObject("response").getJSONObject("data")
@@ -310,6 +352,7 @@ internal object CoreRuntime {
             "NETWORK_SETTINGS_STALE", "NETWORK_SETTINGS_STORAGE",
             "SUBSCRIPTION_FORMAT_UNSUPPORTED","SUBSCRIPTION_DOWNLOAD_FAILED","CLASSIC_IMPORT_BUSY",
             "NO_CLASSIC_SUBSCRIPTION","CLASSIC_SUBSCRIPTION_CHANGED","CLASSIC_PROFILE_LIMIT","NETODE_GUEST_LINK","GUEST_UPGRADE_REQUIRED",
-            "TRIAL_OFFER_CHANGED","VPN_NOT_CONNECTED")) code else "CORE_UNAVAILABLE"
+            "TRIAL_OFFER_CHANGED","VPN_NOT_CONNECTED","EMERGENCY_CODE_INVALID","EMERGENCY_CODE_EXPIRED","EMERGENCY_CODE_SIGNATURE_FAILED",
+            "TELEMETRY_DISABLED","PROTOCOL_UNSUPPORTED")) code else "CORE_UNAVAILABLE"
     }
 }

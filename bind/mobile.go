@@ -14,6 +14,8 @@ import (
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/subscription"
 	"netode.local/netcore/common/trust"
+	"netode.local/netcore/engine"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -67,6 +69,22 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	if e != nil || fetch.ValidateMobileRealm(realm, r.Operation, nil) != nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
+	if r.Operation == "profile" && r.EngineName == "" {
+		if eng, engErr := engine.Default(); engErr == nil {
+			caps := eng.Caps()
+			r.EngineName = caps.Name
+			if r.EngineCaps == "" {
+				var canonical []string
+				for _, p := range caps.Protocols {
+					switch p {
+					case engine.ProtocolVLESSRealityTCP, engine.ProtocolVLESSRealityXHTTP, engine.ProtocolShadowTLSv3, engine.ProtocolHysteria2:
+						canonical = append(canonical, string(p))
+					}
+				}
+				r.EngineCaps = strings.Join(canonical, ",")
+			}
+		}
+	}
 	var expected envelope.Scope
 	if envelope.DecodeStrict(sessionScope, &expected) != nil {
 		return nil, errors.New("INVALID_CONTEXT")
@@ -104,6 +122,26 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	}, Validate: func(body []byte, _ profile.Endpoint) error {
 		if r.Operation == "support_list" || r.Operation == "support_open" {
 			return fetch.ValidateSupportTickets(body, expected.AccountScope, thumb)
+		}
+		switch r.Operation {
+		case "transactions":
+			return fetch.ValidateTransactions(body, expected.AccountScope, thumb)
+		case "balance_pay":
+			return fetch.ValidateBalancePay(body, expected.AccountScope, thumb)
+		case "balance_topup_link":
+			return fetch.ValidateBalanceTopupLink(body, expected.AccountScope, thumb)
+		case "billing_upgrade":
+			return fetch.ValidateBillingUpgrade(body, expected.AccountScope, thumb)
+		case "referral_info":
+			return fetch.ValidateReferralInfo(body, expected.AccountScope, thumb)
+		case "referral_list":
+			return fetch.ValidateReferralList(body, expected.AccountScope, thumb)
+		case "account_settings":
+			return fetch.ValidateAccountSettings(body, expected.AccountScope, thumb)
+		case "reset_subscription_link":
+			return fetch.ValidateResetSubscriptionLink(body, expected.AccountScope, thumb, r.Subscription)
+		case "consultant_chat":
+			return fetch.ValidateConsultantChat(body)
 		}
 		switch r.Operation {
 		case "account_close_password", "account_close_google", "account_close_telegram":

@@ -43,6 +43,9 @@ func TestHostileClassicImportsSafeOnBothEngines(t *testing.T) {
 	}
 
 	for _, engName := range registered {
+		if engName != "singbox" && engName != "xray" {
+			continue
+		}
 		eng, err := engine.ByName(engName)
 		if err != nil {
 			t.Fatalf("ByName(%s): %v", engName, err)

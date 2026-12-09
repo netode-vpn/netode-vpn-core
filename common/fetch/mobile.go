@@ -56,6 +56,13 @@ type MobileRequest struct {
 	CheckoutID      string `json:"checkout_id,omitempty"`
 	Subject         string `json:"subject,omitempty"`
 	Message         string `json:"message,omitempty"`
+	AmountMinor     int64  `json:"amount_minor,omitempty"`
+	Currency        string `json:"currency,omitempty"`
+	Confirm         bool   `json:"confirm,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	Lang            string `json:"lang,omitempty"`
+	EngineName      string `json:"engine_name,omitempty"`
+	EngineCaps      string `json:"engine_caps,omitempty"`
 }
 type MobileProof func(method, target, access, nonce string) (string, error)
 
@@ -196,6 +203,39 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 	}
 	if r.Operation == "support_open" {
 		fields = append(fields, "subject", "message")
+	}
+	if r.Operation == "balance_pay" {
+		fields = append(fields, "plan_id", "catalog_revision")
+	}
+	if r.Operation == "balance_topup_link" {
+		fields = append(fields, "amount_minor", "currency", "payment_method")
+	}
+	if r.Operation == "billing_upgrade" {
+		fields = append(fields, "plan_id")
+	}
+	if r.Operation == "account_settings" {
+		fields = append(fields, "currency")
+	}
+	if r.Operation == "reset_subscription_link" {
+		fields = append(fields, "confirm")
+	}
+	if r.Operation == "consultant_chat" {
+		fields = append(fields, "session_id", "message", "lang")
+	}
+	if r.Operation == "profile" {
+		var members map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &members)
+		for _, name := range []string{"engine_name", "engine_caps"} {
+			if value, present := members[name]; present {
+				if string(value) == "null" {
+					return r, ErrPolicy
+				}
+				fields = append(fields, name)
+			}
+		}
+		if !validEngineNameHeader(r.EngineName) || !validEngineCapsHeader(r.EngineCaps) {
+			return r, ErrPolicy
+		}
 	}
 	if envelope.ExactMembers(raw, fields...) != nil {
 		return r, ErrPolicy
@@ -374,6 +414,12 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" {
 			return r, ErrPolicy
 		}
+	case "transactions", "balance_pay", "balance_topup_link", "billing_upgrade",
+		"referral_info", "referral_list", "account_settings",
+		"reset_subscription_link", "consultant_chat":
+		if !validV1MobileRequest(r) {
+			return r, ErrPolicy
+		}
 	default:
 		return r, ErrPolicy
 	}
@@ -386,7 +432,7 @@ func ValidateMobileRealm(realm, operation string, edges []Edge) error {
 	if strings.HasPrefix(operation, "account_close_") && realm != "production" {
 		return ErrPolicy
 	}
-	if (operation == "account_info" || operation == "email_resend" || operation == "register" || operation == "telegram_code" || operation == "google" || operation == "subscription" || operation == "subscriptions" || operation == "account_login" || operation == "select" || operation == "billing_plans" || operation == "billing_quote" || strings.HasPrefix(operation, "checkout_")) && realm != "production" {
+	if (operation == "account_info" || operation == "email_resend" || operation == "register" || operation == "telegram_code" || operation == "google" || operation == "subscription" || operation == "subscriptions" || operation == "account_login" || operation == "select" || operation == "billing_plans" || operation == "billing_quote" || strings.HasPrefix(operation, "checkout_") || isV1MobileOperation(operation)) && realm != "production" {
 		return ErrPolicy
 	}
 	if realm != "lab" && realm != "staging" && realm != "production" {
@@ -437,7 +483,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	if strings.HasPrefix(r.Operation, "guest_") && (c.MobileRealm != "production" || r.Operation == "guest_session" && r.guestToken == "") {
 		return result
 	}
-	if _, e := ParseMobile(raw); e != nil || sign == nil || (!direct && len(c.Nodes) == 0) || (len(c.Nodes) > 0 && c.Dial == nil) || c.Roots == nil || c.Validate == nil || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 {
+	if _, e := ParseMobile(raw); e != nil || (sign == nil && !(r.Operation == "consultant_chat" && r.Access == "")) || (!direct && len(c.Nodes) == 0) || (len(c.Nodes) > 0 && c.Dial == nil) || c.Roots == nil || c.Validate == nil || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 {
 		return result
 	}
 	for _, n := range c.Nodes {
@@ -454,7 +500,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 		if ValidateMobileRealm(c.MobileRealm, r.Operation, c.Edges) != nil {
 			return result
 		}
-	} else if r.Operation == "account_info" || r.Operation == "devices" || r.Operation == "device_revoke" || r.Operation == "email_resend" || r.Operation == "email_password" || r.Operation == "password_change" || r.Operation == "register" || r.Operation == "telegram_code" || r.Operation == "google" || r.Operation == "google_link" || strings.HasPrefix(r.Operation, "tg_") || r.Operation == "password_login" || r.Operation == "select" || r.Operation == "billing_plans" || r.Operation == "billing_quote" || strings.HasPrefix(r.Operation, "checkout_") || strings.HasPrefix(r.Operation, "pair_") {
+	} else if r.Operation == "account_info" || r.Operation == "devices" || r.Operation == "device_revoke" || r.Operation == "email_resend" || r.Operation == "email_password" || r.Operation == "password_change" || r.Operation == "register" || r.Operation == "telegram_code" || r.Operation == "google" || r.Operation == "google_link" || strings.HasPrefix(r.Operation, "tg_") || r.Operation == "password_login" || r.Operation == "select" || r.Operation == "billing_plans" || r.Operation == "billing_quote" || strings.HasPrefix(r.Operation, "checkout_") || strings.HasPrefix(r.Operation, "pair_") || isV1MobileOperation(r.Operation) {
 		return result // Production requires an explicitly selected realm.
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -517,7 +563,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 						result.Code, result.HTTPStatus = code, status
 						return result
 					}
-					authoritative := code == "AUTH_REQUIRED" || code == "ACCESS_DENIED" || code == "SESSION_REAUTH_REQUIRED" || code == "SESSION_OPERATION_CONFLICT" || code == "SESSION_LOGIN_UNSUPPORTED" || code == "FETCH_POLICY_REJECTED" || strings.HasPrefix(code, "REGISTRATION_") || strings.HasPrefix(code, "BILLING_") || strings.HasPrefix(code, "GOOGLE_") || strings.HasPrefix(code, "GUEST_") || strings.HasPrefix(code, "EMAIL_PASSWORD_") || strings.HasPrefix(code, "PASSWORD_CHANGE_")
+					authoritative := code == "AUTH_REQUIRED" || code == "ACCESS_DENIED" || code == "SESSION_REAUTH_REQUIRED" || code == "SESSION_OPERATION_CONFLICT" || code == "SESSION_LOGIN_UNSUPPORTED" || code == "FETCH_POLICY_REJECTED" || code == "INSUFFICIENT_BALANCE" || code == "FREE_UPGRADE_UNAVAILABLE" || code == "IDEMPOTENCY_CONFLICT" || strings.HasPrefix(code, "REGISTRATION_") || strings.HasPrefix(code, "BILLING_") || strings.HasPrefix(code, "GOOGLE_") || strings.HasPrefix(code, "GUEST_") || strings.HasPrefix(code, "EMAIL_PASSWORD_") || strings.HasPrefix(code, "PASSWORD_CHANGE_")
 					if ((status == 400 || status == 401 || status == 403 || status == 409) && authoritative) || strings.HasPrefix(code, "CHECKOUT_") || status == 429 || code == "DEVICE_PROOF_FAILED" || code == "GOOGLE_UNAVAILABLE" {
 						result.Code = code
 						result.HTTPStatus = status
@@ -673,18 +719,66 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 		body = []byte("{}")
 	case "subscription_link":
 		method, path = http.MethodGet, "/api/m/v1/subscription/link"
+	case "transactions":
+		method, path = http.MethodGet, TransactionsPath
+	case "balance_pay":
+		path = BalancePayPath
+		var target any
+		if r.Subscription != "" {
+			target = r.Subscription
+		}
+		body, _ = json.Marshal(map[string]any{
+			"plan_id":          r.Plan,
+			"subscription_id":  target,
+			"catalog_revision": r.CatalogRevision,
+		})
+	case "balance_topup_link":
+		path = BalanceTopupLinkPath
+		body, _ = json.Marshal(map[string]any{
+			"amount_minor":   r.AmountMinor,
+			"currency":       r.Currency,
+			"payment_method": r.PaymentMethod,
+		})
+	case "billing_upgrade":
+		path = BillingUpgradePath
+		body, _ = json.Marshal(map[string]any{
+			"subscription_id": r.Subscription,
+			"plan_id":         r.Plan,
+		})
+	case "referral_info":
+		method, path = http.MethodGet, ReferralInfoPath
+	case "referral_list":
+		method, path = http.MethodGet, ReferralListPath
+	case "account_settings":
+		method, path = http.MethodPatch, AccountSettingsPath
+		body, _ = json.Marshal(map[string]string{"preferred_currency": r.Currency})
+	case "reset_subscription_link":
+		path = resetSubscriptionLinkPath(r.Subscription)
+		body, _ = json.Marshal(map[string]bool{"confirm": r.Confirm})
+	case "consultant_chat":
+		path = ConsultantChatPath
+		body, _ = json.Marshal(map[string]string{
+			"session_id": r.SessionID,
+			"message":    r.Message,
+			"lang":       r.Lang,
+		})
 	case "account_info", "devices", "profile", "subscription", "subscriptions", "billing_plans":
 		method = http.MethodGet
 	}
 	defer clear(body)
 	target := "https://" + edge.ServerName + path
-	proof, e := sign(method, target, r.Access, nonce)
-	if e != nil || len(proof) > 8192 || len(proof) == 0 {
-		return nil, 0, 0, "", "DEVICE_PROOF_FAILED"
-	}
-	for _, ch := range proof {
-		if ch < 33 || ch > 126 {
+	anonymousConsultant := r.Operation == "consultant_chat" && r.Access == ""
+	var proof string
+	if !anonymousConsultant {
+		var e error
+		proof, e = sign(method, target, r.Access, nonce)
+		if e != nil || len(proof) > 8192 || len(proof) == 0 {
 			return nil, 0, 0, "", "DEVICE_PROOF_FAILED"
+		}
+		for _, ch := range proof {
+			if ch < 33 || ch > 126 {
+				return nil, 0, 0, "", "DEVICE_PROOF_FAILED"
+			}
 		}
 	}
 	transport := c.transport(ctx, node, edge, ip)
@@ -697,9 +791,19 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	req.GetBody = nil
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("DPoP", proof)
+	if !anonymousConsultant {
+		req.Header.Set("DPoP", proof)
+	}
 	if r.Operation == "account_info" {
 		req.Header.Set("X-Netode-Password-Change", "1")
+	}
+	if r.Operation == "profile" {
+		if r.EngineName != "" {
+			req.Header.Set("X-Netode-Engine", r.EngineName)
+		}
+		if r.EngineCaps != "" {
+			req.Header.Set("X-Netode-Engine-Caps", r.EngineCaps)
+		}
 	}
 	if r.DeviceModel != "" {
 		req.Header.Set("X-Netode-Device-Model", base64.RawURLEncoding.EncodeToString([]byte(r.DeviceModel)))
@@ -707,9 +811,11 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	if r.AppVersion != "" {
 		req.Header.Set("X-Netode-App-Version", base64.RawURLEncoding.EncodeToString([]byte(r.AppVersion)))
 	}
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPatch {
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Idempotency-Key", r.Idempotency)
+		if r.Idempotency != "" {
+			req.Header.Set("Idempotency-Key", r.Idempotency)
+		}
 	}
 	if r.Access != "" {
 		req.Header.Set("Authorization", "DPoP "+r.Access)
@@ -726,8 +832,11 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	if strings.HasPrefix(r.Operation, "support_") {
 		limit = supportLimit
 	}
-	if r.Operation == "devices" || r.Operation == "device_revoke" {
+	if r.Operation == "devices" || r.Operation == "device_revoke" || r.Operation == "referral_list" || r.Operation == "consultant_chat" {
 		limit = 32768
+	}
+	if r.Operation == "transactions" {
+		limit = 65536
 	}
 	if r.Operation == "profile" && res.StatusCode == 200 {
 		limit = envelope.MaxEnvelopeBytes
@@ -896,6 +1005,19 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 			}
 			if res.StatusCode == 409 && r.Operation == "billing_quote" {
 				known := map[string]string{"billing_quote_changed": "BILLING_QUOTE_CHANGED", "billing_method_unavailable": "BILLING_METHOD_UNAVAILABLE", "billing_target_unavailable": "BILLING_TARGET_UNAVAILABLE", "billing_target_required": "BILLING_TARGET_REQUIRED"}
+				if name := known[failure.Error]; name != "" {
+					return nil, res.StatusCode, 0, "", name
+				}
+			}
+			if res.StatusCode == 409 && (r.Operation == "balance_pay" || r.Operation == "billing_upgrade" || r.Operation == "balance_topup_link" || r.Operation == "reset_subscription_link") {
+				known := map[string]string{
+					"billing_quote_changed":      "BILLING_QUOTE_CHANGED",
+					"insufficient_balance":       "INSUFFICIENT_BALANCE",
+					"billing_target_required":    "BILLING_TARGET_REQUIRED",
+					"billing_target_unavailable": "BILLING_TARGET_UNAVAILABLE",
+					"free_upgrade_unavailable":   "FREE_UPGRADE_UNAVAILABLE",
+					"idempotency_conflict":       "IDEMPOTENCY_CONFLICT",
+				}
 				if name := known[failure.Error]; name != "" {
 					return nil, res.StatusCode, 0, "", name
 				}

@@ -22,6 +22,7 @@ internal object CoreSession {
         var subscriptionLink: JSONObject? = null
         var supportTickets: org.json.JSONArray? = null
         var closureReply: JSONObject? = null
+        var v1Reply: JSONObject? = null
     }
     private val jobs=LinkedHashMap<String,Job>()
     private val worker=Executors.newSingleThreadExecutor()
@@ -36,6 +37,8 @@ internal object CoreSession {
     @Volatile private var inventorySummary=JSONObject().put("snapshot",JSONObject.NULL).put("refresh_due",false)
     @Volatile private var emailSummary=JSONObject().put("snapshot",JSONObject.NULL).put("refresh_due",false)
     @Volatile private var devicesSummary = JSONObject()
+    @Volatile private var transactionsSummary = JSONObject()
+    @Volatile private var referralSummary = JSONObject()
     @Volatile private var billingSummary=BillingSnapshotPublication<JSONObject>()
     @Volatile private var checkoutSummary=JSONObject()
     @Volatile private var checkoutUrl: String?=null
@@ -67,7 +70,7 @@ internal object CoreSession {
                 val version = runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull()
                 request.put("app_version", version.orEmpty().filterNot(Char::isISOControl).take(32))
             }
-            val account=if(operation.startsWith("account_close_") || operation in setOf("account_info","email_resend","email_password","password_change","devices","device_revoke","checkout_link","checkout_resume","checkout_status","billing_plans","billing_quote","profile","logout","subscription","subscriptions","subscription_link","select","guest_upgrade","trial_offer","trial_activate","google_link","support_list","support_open")) {
+            val account=if(operation.startsWith("account_close_") || operation in setOf("account_info","email_resend","email_password","password_change","devices","device_revoke","checkout_link","checkout_resume","checkout_status","billing_plans","billing_quote","profile","logout","subscription","subscriptions","subscription_link","select","guest_upgrade","trial_offer","trial_activate","google_link","support_list","support_open","transactions","balance_pay","balance_topup_link","billing_upgrade","referral_info","referral_list","account_settings","reset_subscription_link") || (operation == "consultant_chat" && request.optString("access").isNotEmpty())) {
                 val payload = Base64.decode(request.getString("access").split('.')[1], Base64.URL_SAFE or Base64.NO_WRAP)
                 try { JSONObject(String(payload, Charsets.UTF_8)).getString("sub") } finally { payload.fill(0) }
             } else "lab-account"
@@ -296,6 +299,42 @@ internal object CoreSession {
                     "session_checkout_create" -> m.checkout("create",cancelled)
                     "session_checkout_resume" -> m.checkout("resume",cancelled)
                     "session_checkout_status" -> m.checkout("status",cancelled)
+                    "session_transactions" -> {
+                        var code = m.transactions(cancelled)
+                        if (code == "SESSION_REFRESH_REQUIRED" || code == "AUTH_REQUIRED") {
+                            val refreshed = m.refresh(cancelled, force = code == "AUTH_REQUIRED")
+                            code = if (refreshed in setOf("SESSION_UPDATED", "SESSION_ACCOUNT_UPDATED", "SESSION_UNCHANGED"))
+                                m.transactions(cancelled) else refreshed
+                        }
+                        code
+                    }
+                    "session_referral" -> {
+                        var code = m.referral(cancelled)
+                        if (code == "SESSION_REFRESH_REQUIRED" || code == "AUTH_REQUIRED") {
+                            val refreshed = m.refresh(cancelled, force = code == "AUTH_REQUIRED")
+                            code = if (refreshed in setOf("SESSION_UPDATED", "SESSION_ACCOUNT_UPDATED", "SESSION_UNCHANGED"))
+                                m.referral(cancelled) else refreshed
+                        }
+                        code
+                    }
+                    "session_balance_pay", "session_balance_topup_link", "session_billing_upgrade",
+                    "session_account_settings", "session_reset_subscription_link" -> {
+                        val wireOp = job.operation.removePrefix("session_")
+                        val params = request.getJSONObject("params")
+                        var response = m.v1SignedPost(wireOp, params, cancelled)
+                        if (response.first == "SESSION_REFRESH_REQUIRED" || response.first == "AUTH_REQUIRED") {
+                            val refreshed = m.refresh(cancelled, force = response.first == "AUTH_REQUIRED")
+                            response = if (refreshed in setOf("SESSION_UPDATED", "SESSION_ACCOUNT_UPDATED", "SESSION_UNCHANGED"))
+                                m.v1SignedPost(wireOp, params, cancelled) else refreshed to null
+                        }
+                        synchronized(jobs) { if (job.state != "CANCELLED") job.v1Reply = response.second }
+                        response.first
+                    }
+                    "session_consultant_chat" -> {
+                        val response = m.consultantChat(request.getJSONObject("params"), cancelled)
+                        synchronized(jobs) { if (job.state != "CANCELLED") job.v1Reply = response.second }
+                        response.first
+                    }
                     else -> error("INVALID_REQUEST")
                     }
                 }
@@ -325,6 +364,10 @@ internal object CoreSession {
                     put("closure_reply", it)
                     j.closureReply = null
                 }
+                if (j.state == "COMPLETED") j.v1Reply?.let {
+                    put("v1_reply", it)
+                    j.v1Reply = null
+                }
             }
     }
     fun takeSubscriptionLink(id: String): JSONObject = synchronized(jobs) {
@@ -346,6 +389,8 @@ internal object CoreSession {
     }
     private fun updateSubscriptionSummary() {
         devicesSummary = runCatching { manager?.devicesStatus() ?: JSONObject() }.getOrDefault(JSONObject())
+        transactionsSummary = runCatching { manager?.transactionsStatus() ?: JSONObject() }.getOrDefault(JSONObject())
+        referralSummary = runCatching { manager?.referralStatus() ?: JSONObject() }.getOrDefault(JSONObject())
         guestSubscriptionSummary = runCatching { manager?.guestSubscriptionStatus() ?: JSONObject() }.getOrDefault(JSONObject())
         emailSummary=runCatching {manager?.accountStatus()?:JSONObject().put("snapshot",JSONObject.NULL).put("refresh_due",false)}
             .getOrElse {JSONObject().put("snapshot",JSONObject.NULL).put("error","EMAIL_STORAGE_UNAVAILABLE").put("refresh_due",false)}
@@ -374,6 +419,8 @@ internal object CoreSession {
         return value
     }
     fun devicesSummary(): JSONObject = JSONObject(devicesSummary.toString())
+    fun transactionsSummary(): JSONObject = JSONObject(transactionsSummary.toString())
+    fun referralSummary(): JSONObject = JSONObject(referralSummary.toString())
 
     fun accountSummary(): JSONObject {
         val value=JSONObject(emailSummary.toString())

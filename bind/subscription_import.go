@@ -86,7 +86,9 @@ func ClassicSubscriptionSummary(raw []byte) ([]byte, error) {
 	defer clear(body)
 	return json.Marshal(map[string]any{
 		"names":           names,
+		"server_count":    len(parsed.Endpoints),
 		"skipped":         parsed.Skipped,
+		"skipped_count":   parsed.Skipped,
 		"skipped_reasons": parsed.SkippedReasons,
 		"truncated":       parsed.Truncated,
 		"source_kind":     parsed.SourceKind,

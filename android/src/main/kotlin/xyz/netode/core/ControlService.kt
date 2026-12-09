@@ -10,7 +10,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import xyz.netode.libbox.Libbox
 import xyz.netode.netapi.Netapi
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -103,14 +102,7 @@ class ControlService : Service() {
                     }
                     "self_test" -> {
                         if (!BuildConfig.DEBUG) return response("UNSUPPORTED_OPERATION")
-                        check(Netapi.version() == "1.13.13")
-                        val fixture = """{"server":"192.0.2.1","port":443,"uuid":"00112233-4455-6677-8899-aabbccddeeff","server_name":"example.com","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"abcd"}"""
-                        Libbox.checkConfig(Netapi.composeLabProfile(fixture.toByteArray()))
-                        var rejected = false
-                        try { Netapi.composeLabProfile("{\"inbounds\":[]}".toByteArray()) }
-                        catch (_: Exception) { rejected = true }
-                        check(rejected)
-                        response("SELF_TEST_PASSED")
+                        response(TunnelEngineFactory.runSelfTest())
                     }
                     "lab_snapshot_check" -> {
                         if (!BuildConfig.DEBUG) return response("UNSUPPORTED_OPERATION")
@@ -189,8 +181,8 @@ class ControlService : Service() {
                         .put("always_on", CoreRuntime.configured() || CoreClassicImport.hasAnyProfile())
                         .put("mobile_sessions", CoreRuntime.configured())
                         .put("backend_protocol", CoreRuntime.configured())
-                        .put("engine_name", BuildConfig.ENGINE_NAME)
-                        .put("engine_capabilities", EngineCapabilities.capabilitiesJson(BuildConfig.ENGINE_NAME))
+                        .put("engine_name", NativeEngineInfo.engineName())
+                        .put("engine_capabilities", NativeEngineInfo.engineCapabilitiesJson())
                         .put(
                             "commands",
                             JSONArray(
@@ -203,7 +195,15 @@ class ControlService : Service() {
                                     "set_app_routing", "ack_app_routing_notice", "server_status", "set_server_preferences",
                                     "server_check", "cancel_server_check", "status", "start", "stop", "pause", "resume",
                                     "classic_status", "classic_select_active", "classic_preferences", "classic_link_take",
+                                    "classic_batch_check", "classic_batch_status", "cancel_classic_batch_check",
                                     "classic_import", "classic_refresh", "classic_rename", "classic_remove", "classic_connect",
+                                    "expert_settings_status", "set_expert_settings", "set_protocol_pin",
+                                    "apply_emergency_code",
+                                    "telemetry_status", "set_telemetry_opt_in", "submit_reachability_summary",
+                                    "session_transactions", "transactions_status",
+                                    "session_balance_pay", "session_balance_topup_link", "session_billing_upgrade",
+                                    "session_referral", "referral_status",
+                                    "session_account_settings", "session_reset_subscription_link", "session_consultant_chat",
                                     "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile",
                                     "install_bootstrap", "bootstrap_status", "metadata_status", "metadata_refresh",
                                     "metadata_self_test", "maintenance_status", "maintenance_debug_run", "fetch", "fetch_status",
@@ -250,8 +250,8 @@ class ControlService : Service() {
                             .put("active_server_name", CoreStatus.activeServerName)
                             .put("active_server_country", CoreStatus.activeServerCountry)
                             .put("active_protocol", CoreStatus.activeProtocol)
-                            .put("engine_name", BuildConfig.ENGINE_NAME)
-                            .put("engine_capabilities", EngineCapabilities.capabilitiesJson(BuildConfig.ENGINE_NAME)),
+                            .put("engine_name", NativeEngineInfo.engineName())
+                            .put("engine_capabilities", NativeEngineInfo.engineCapabilitiesJson()),
                     )
                 }
                 "pause" -> {
@@ -307,6 +307,19 @@ class ControlService : Service() {
                 "classic_server_check" -> reply.put("code", "ACCEPTED").put("data", CoreClassicProbe.start(this, request))
                 "classic_server_status" -> reply.put("data", CoreClassicProbe.status(request.getJSONObject("params").getString("job_id")))
                 "cancel_classic_server_check" -> reply.put("code", CoreClassicProbe.cancel(request.getJSONObject("params").getString("job_id")))
+                "classic_batch_check" -> {
+                    val (batchCode, batchData) = CoreClassicProbe.startBatch(this, request)
+                    reply.put("code", batchCode).put("data", batchData)
+                }
+                "classic_batch_status" -> reply.put("data", CoreClassicProbe.batchStatus(request.getJSONObject("params").getString("job_id")))
+                "cancel_classic_batch_check" -> reply.put("code", CoreClassicProbe.cancelBatch(request.getJSONObject("params").getString("job_id")))
+                "submit_reachability_summary" -> reply.put("data", CoreTelemetry.submitSummary(this))
+                "transactions_status" -> reply.put("data", CoreSession.transactionsSummary())
+                "referral_status" -> reply.put("data", CoreSession.referralSummary())
+                "session_transactions", "session_referral",
+                "session_balance_pay", "session_balance_topup_link", "session_billing_upgrade",
+                "session_account_settings", "session_reset_subscription_link", "session_consultant_chat" ->
+                    reply.put("code", "ACCEPTED").put("data", CoreSession.start(this, request))
                 "classic_import" -> {
                     val params = request.getJSONObject("params")
                     reply.put("data", CoreClassicImport.import(this, params.getString("source"), params.getBoolean("allow_http")))

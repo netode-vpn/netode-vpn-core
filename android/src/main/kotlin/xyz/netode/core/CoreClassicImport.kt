@@ -85,11 +85,41 @@ internal object CoreClassicImport {
             if (!summary.has("preferences")) {
                 summary.put("preferences", record.optJSONObject("preferences") ?: defaultPreferences())
             }
+            enrichFlatSummaryFields(summary)
             profiles.put(summary)
         }
         return JSONObject()
             .put("active_profile_id", data.activeProfileId)
             .put("profiles", profiles)
+    }
+
+    internal fun enrichFlatSummaryFields(summary: JSONObject): JSONObject {
+        val usage = summary.optJSONObject("usage")
+        if (!summary.has("expire_at")) {
+            val exp = usage?.optLong("expire", -1L)?.takeIf { it > 0L }
+            summary.put("expire_at", exp ?: JSONObject.NULL)
+        }
+        if (!summary.has("upload_bytes")) {
+            val up = if (usage != null && usage.has("upload")) usage.optLong("upload") else null
+            summary.put("upload_bytes", up ?: JSONObject.NULL)
+        }
+        if (!summary.has("download_bytes")) {
+            val down = if (usage != null && usage.has("download")) usage.optLong("download") else null
+            summary.put("download_bytes", down ?: JSONObject.NULL)
+        }
+        if (!summary.has("total_bytes")) {
+            val total = usage?.optLong("total", -1L)?.takeIf { it > 0L }
+            summary.put("total_bytes", total ?: JSONObject.NULL)
+        }
+        val namesCount = summary.optJSONArray("names")?.length() ?: summary.optJSONArray("servers")?.length() ?: 0
+        if (!summary.has("server_count")) summary.put("server_count", namesCount)
+        if (!summary.has("skipped_count")) summary.put("skipped_count", summary.optInt("skipped", 0))
+        if (!summary.has("skipped_reasons")) summary.put("skipped_reasons", JSONObject())
+        if (!summary.has("truncated")) summary.put("truncated", false)
+        if (!summary.has("source_kind")) {
+            summary.put("source_kind", if (summary.optBoolean("remote")) "url" else "uri")
+        }
+        return summary
     }
 
     fun hasAnyProfile(): Boolean = readData().profiles.length() > 0
@@ -297,6 +327,7 @@ internal object CoreClassicImport {
             if (usage.length() > 0) summary.put("usage", usage)
             val prefs = existingRecord?.optJSONObject("preferences") ?: defaultPreferences()
             summary.put("preferences", prefs)
+            enrichFlatSummaryFields(summary)
             check(!stopped()) { "SESSION_CANCELLED" }
             val record = JSONObject().put("source", if (remote) source else "").put("allow_http", allowHttp)
                 .put("netode_fallback", netodeFallback).put("title_override", titleOverride).put("body", body)
@@ -402,6 +433,76 @@ internal object CoreClassicImport {
         return composed to target
     }
 
+    fun composeNeutralConfig(
+        profileId: String?,
+        revision: String?,
+        index: Int,
+        mtu: Int,
+        allowLan: Boolean,
+        strictMode: Boolean,
+        customRulesJson: ByteArray,
+        ruDirect: Boolean,
+    ): Pair<ByteArray, ClassicRecoveryTarget> {
+        check(index in 0 until MAX_SERVERS) { "CLASSIC_SUBSCRIPTION_CHANGED" }
+        val data = readData()
+        val (resolvedId, record) = when {
+            !profileId.isNullOrEmpty() && data.profiles.has(profileId) -> profileId to data.profiles.getJSONObject(profileId)
+            !revision.isNullOrEmpty() -> atRevision(data, revision) ?: error("CLASSIC_SUBSCRIPTION_CHANGED")
+            else -> error("NO_CLASSIC_SUBSCRIPTION")
+        }
+        val target = extractTarget(resolvedId, record, index) ?: error("CLASSIC_SUBSCRIPTION_CHANGED")
+        val raw = Base64.decode(record.getString("body"), Base64.NO_WRAP)
+        val neutral = try {
+            Netapi.composeClassicNeutralConfig(raw, index, mtu, allowLan, strictMode, customRulesJson, ruDirect)
+        } finally {
+            raw.fill(0)
+        }
+        return neutral to target
+    }
+
     fun newProbe(revision: String, index: Int, platform: xyz.netode.netapi.FetchPlatform) =
         withBody(revision) { Netapi.newClassicProbeSession(it, index.toLong(), platform) }
+
+    fun newBatchProbe(
+        profileId: String,
+        revision: String,
+        indices: List<Int>,
+        networkSig: String,
+        platform: xyz.netode.netapi.FetchPlatform,
+    ): xyz.netode.netapi.ClassicBatchProbeSession {
+        val data = readData()
+        val record = data.profiles.optJSONObject(profileId) ?: error("NO_CLASSIC_SUBSCRIPTION")
+        check(record.getJSONObject("summary").optString("revision") == revision) { "CLASSIC_SUBSCRIPTION_CHANGED" }
+        val raw = Base64.decode(record.getString("body"), Base64.NO_WRAP)
+        val indicesRaw = JSONArray(indices).toString().toByteArray(Charsets.UTF_8)
+        return try {
+            Netapi.newClassicBatchProbeSession(raw, indicesRaw, networkSig, platform)
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    fun recordBatchResults(profileId: String, revision: String, results: JSONArray) {
+        if (!::store.isInitialized) return
+        val data = readData()
+        val record = data.profiles.optJSONObject(profileId) ?: return
+        val summary = record.optJSONObject("summary") ?: return
+        if (summary.optString("revision") != revision) return
+        val servers = summary.optJSONArray("servers") ?: return
+        val nowSec = System.currentTimeMillis() / 1000L
+        val byIndex = HashMap<Int, JSONObject>(results.length())
+        for (i in 0 until results.length()) {
+            val item = results.optJSONObject(i) ?: continue
+            byIndex[item.optInt("index", -1)] = item
+        }
+        for (i in 0 until servers.length()) {
+            val srv = servers.optJSONObject(i) ?: continue
+            val item = byIndex[srv.optInt("index", i)] ?: continue
+            srv.put("quality", item.optString("quality", "none"))
+            if (item.isNull("rtt_ms")) srv.put("last_rtt_ms", JSONObject.NULL)
+            else srv.put("last_rtt_ms", item.optInt("rtt_ms"))
+            srv.put("last_checked_at", nowSec)
+        }
+        saveData(data)
+    }
 }

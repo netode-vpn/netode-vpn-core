@@ -97,6 +97,9 @@ def write_receipt(root):
         raise ValueError("AAR does not record the reviewed local sing-tun replacement")
     values = {"format": "1", "aar.sha256": sha256(aar), "inputs.sha256": input_digest(root),
               "dependency.patch-set": variant, "native.sha256": hashlib.sha256(native).hexdigest()}
+    xray_aar = root / "android/libs/netcore-xray.aar"
+    if xray_aar.exists():
+        values["xray.aar.sha256"] = sha256(xray_aar)
     (root / RECEIPT).write_text("".join(key + "=" + value + "\n" for key, value in values.items()), encoding="utf-8")
 
 
@@ -107,6 +110,11 @@ def verify_aar(root, required_patch_set=None):
             or values.get("aar.sha256") != sha256(root / "android/libs/netcore.aar")
             or values.get("inputs.sha256") != input_digest(root)):
         raise ValueError("Native AAR is stale or unverified; run build-native.ps1")
+    xray_aar = root / "android/libs/netcore-xray.aar"
+    recorded_xray = values.get("xray.aar.sha256")
+    if xray_aar.exists() or recorded_xray is not None:
+        if not xray_aar.exists() or recorded_xray != sha256(xray_aar):
+            raise ValueError("Xray native AAR is stale or unverified; run build-native.ps1")
 
 
 if __name__ == "__main__":

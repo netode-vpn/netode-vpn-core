@@ -25,7 +25,7 @@ if (releaseTrustDir != null) {
 }
 
 val singboxAar = file("libs/netcore.aar")
-val xrayAar = file("libs/netcore-xray.aar").takeIf { it.isFile } ?: singboxAar
+val xrayAar = file("libs/netcore-xray.aar")
 
 android {
     namespace = "xyz.netode.core"
@@ -95,6 +95,13 @@ val verifyNativeAar by tasks.registering {
                 values.getProperty("aar.sha256") == hash(aar.readBytes()),
         ) {
             "Native AAR changed or is unverified; run scripts/build-native.ps1"
+        }
+        val recordedXraySha = values.getProperty("xray.aar.sha256")
+        val xrayFile = nativeRoot.resolve("android/libs/netcore-xray.aar")
+        if (!recordedXraySha.isNullOrEmpty() || xrayFile.isFile) {
+            check(xrayFile.isFile && recordedXraySha == hash(xrayFile.readBytes())) {
+                "Xray native AAR changed or is unverified; run scripts/build-native.ps1"
+            }
         }
         val excluded = setOf(".git", "build", ".gradle", "__pycache__")
         val paths = mutableListOf(nativeRoot.resolve("go.mod"), nativeRoot.resolve("go.sum"))
