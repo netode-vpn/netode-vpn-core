@@ -234,26 +234,19 @@ func TestHostileUnsupportedProtocolsRejected(t *testing.T) {
 	if _, err := ParseImport([]byte(rawJSON)); err == nil {
 		t.Fatalf("expected unsupported JSON outbound types to be rejected")
 	}
-	// TUIC is excluded from v1.0 engines (D27): verify canonical NeutralConfig protocol is not in supported engine list.
+	// TUIC is excluded from v1.0 (D26/D27): standalone tuic:// must be rejected and mixed list must skip it.
 	tuicURI := "tuic://00112233-4455-6677-8899-aabbccddeeff:pass@vpn.example.com:443#TuicNode"
-	parsed, err := ParseImport([]byte(tuicURI))
-	if err == nil && len(parsed.Endpoints) > 0 {
-		for _, proto := range []engine.ProtocolKind{
-			engine.ProtocolVLESSRealityTCP,
-			engine.ProtocolVLESSRealityXHTTP,
-			engine.ProtocolShadowTLSv3,
-			engine.ProtocolHysteria2,
-			engine.ProtocolVLESS,
-			engine.ProtocolVMess,
-			engine.ProtocolTrojan,
-			engine.ProtocolShadowsocks,
-			engine.ProtocolWireGuard,
-			engine.ProtocolAnyTLS,
-		} {
-			if parsed.Endpoints[0].Spec.Protocol == proto {
-				t.Fatalf("tuic must not masquerade as supported v1 protocol %s", proto)
-			}
-		}
+	if parsed, err := ParseImport([]byte(tuicURI)); err == nil || len(parsed.Endpoints) > 0 {
+		t.Fatalf("tuic:// must be rejected as unsupported_protocol, got endpoints=%d err=%v", len(parsed.Endpoints), err)
+	}
+	mixed := "vless://00112233-4455-6677-8899-aabbccddeeff@vpn.example.com:443?security=tls&sni=vpn.example.com#Ok\n" + tuicURI
+	parsedMixed, err := ParseImport([]byte(mixed))
+	if err != nil {
+		t.Fatalf("mixed list with tuic should succeed with 1 valid + 1 skipped: %v", err)
+	}
+	if len(parsedMixed.Endpoints) != 1 || parsedMixed.Skipped != 1 || parsedMixed.SkippedReasons["unsupported_protocol"] != 1 {
+		t.Fatalf("expected 1 endpoint and 1 unsupported_protocol skip for tuic, got endpoints=%d skipped=%d reasons=%v",
+			len(parsedMixed.Endpoints), parsedMixed.Skipped, parsedMixed.SkippedReasons)
 	}
 }
 

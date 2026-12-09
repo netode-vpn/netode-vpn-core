@@ -25,7 +25,7 @@ func TestImportsSanitizedEndpointsFromSupportedFormats(t *testing.T) {
 		want int
 		skip int
 	}{
-		{link, 1, 0}, {uris, 6, 1}, {base64.StdEncoding.EncodeToString([]byte(uris)), 6, 1},
+		{link, 1, 0}, {uris, 5, 2}, {base64.StdEncoding.EncodeToString([]byte(uris)), 5, 2},
 		{`{"outbounds":[{"type":"trojan","server":"vpn.example.com","server_port":443,"password":"fictional",
 		          "tls":{"enabled":true},"bind_interface":"ignored-device"},{"type":"direct"}],
 		      "inbounds":[{"type":"socks","tag":"ignored-listener"}],"route":{"rule_set":[{"url":"ignored-remote"}]}}`, 1, 1},

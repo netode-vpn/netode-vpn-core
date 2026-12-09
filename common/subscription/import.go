@@ -688,7 +688,7 @@ func sanitizeEndpoint(in map[string]any) (ImportedEndpoint, string) {
 	}
 
 	switch kind {
-	case "vless", "vmess", "tuic":
+	case "vless", "vmess":
 		uuid := stringValue(in, "uuid")
 		if !uuidPattern.MatchString(uuid) {
 			return ImportedEndpoint{}, "invalid_credentials"
@@ -733,7 +733,7 @@ func sanitizeEndpoint(in map[string]any) (ImportedEndpoint, string) {
 		spec.Protocol = engine.ProtocolVMess
 		spec.VMess = &engine.VMessSpec{UUID: out["uuid"].(string), Security: security}
 
-	case "shadowsocks", "trojan", "hysteria2", "anytls", "tuic":
+	case "shadowsocks", "trojan", "hysteria2", "anytls":
 		password := stringValue(in, "password")
 		if password == "" || len(password) > 512 {
 			return ImportedEndpoint{}, "invalid_credentials"
@@ -776,8 +776,6 @@ func sanitizeEndpoint(in map[string]any) (ImportedEndpoint, string) {
 				hy.DownMbps = down
 			}
 			spec.Hysteria2 = hy
-		case "tuic":
-			spec.Protocol = engine.ProtocolKind("tuic")
 		}
 	default:
 		return ImportedEndpoint{}, "unsupported_protocol"
@@ -799,7 +797,7 @@ func sanitizeEndpoint(in map[string]any) (ImportedEndpoint, string) {
 			}
 		}
 	}
-	if (kind == "trojan" || kind == "hysteria2" || kind == "anytls" || kind == "tuic" || out["flow"] == "xtls-rprx-vision") && tlsMap == nil {
+	if (kind == "trojan" || kind == "hysteria2" || kind == "anytls" || out["flow"] == "xtls-rprx-vision") && tlsMap == nil {
 		return ImportedEndpoint{}, "tls_required"
 	}
 
@@ -821,7 +819,7 @@ func sanitizeEndpoint(in map[string]any) (ImportedEndpoint, string) {
 		}
 	}
 	transportName := "tcp"
-	if kind == "hysteria2" || kind == "tuic" {
+	if kind == "hysteria2" {
 		transportName = "udp"
 	} else if transportSpec != nil {
 		transportName = string(transportSpec.Type)
@@ -1383,9 +1381,6 @@ func endpointFromURI(line string) map[string]any {
 		}
 		out["password"] = user
 
-	case "tuic":
-		out["uuid"], out["password"] = user, secret
-
 	default:
 		return map[string]any{"_skip_reason": "unsupported_protocol"}
 	}
@@ -1582,7 +1577,7 @@ func clashEndpoint(fields map[string]any) map[string]any {
 		out["transport"] = t
 	}
 
-	if fields["tls"] == true || kind == "trojan" || kind == "hysteria2" || kind == "anytls" || kind == "tuic" {
+	if fields["tls"] == true || kind == "trojan" || kind == "hysteria2" || kind == "anytls" {
 		name := stringValue(fields, "servername")
 		if name == "" {
 			name = stringValue(fields, "sni")
