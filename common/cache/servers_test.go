@@ -52,7 +52,8 @@ func TestClassicProbeRequestValidation(t *testing.T) {
 		valid  bool
 	}{
 		{"classic_server_check", map[string]any{"revision": "profile-1", "index": 0}, true},
-		{"classic_server_check", map[string]any{"revision": "profile-1", "index": 64}, false},
+		{"classic_server_check", map[string]any{"revision": "profile-1", "index": 255}, true},
+		{"classic_server_check", map[string]any{"revision": "profile-1", "index": 256}, false},
 		{"classic_server_check", map[string]any{"revision": "profile-1", "index": nil}, false},
 		{"classic_server_check", map[string]any{"revision": "profile-1", "index": 0, "host": "extra"}, false},
 		{"classic_server_status", map[string]any{"job_id": "classic-job-1"}, true},

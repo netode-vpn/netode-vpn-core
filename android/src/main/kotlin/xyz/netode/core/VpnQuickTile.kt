@@ -19,6 +19,12 @@ class VpnQuickTile : TileService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var observing: Job? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        CoreRuntime.initialize(this)
+        CoreClassicImport.initialize(this)
+    }
+
     override fun onStartListening() {
         super.onStartListening()
         observing?.cancel()
@@ -29,6 +35,20 @@ class VpnQuickTile : TileService() {
                     "CONNECTED" -> Tile.STATE_ACTIVE
                     "STARTING", "STOPPING" -> Tile.STATE_UNAVAILABLE
                     else -> Tile.STATE_INACTIVE
+                }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    tile.subtitle = when (phase) {
+                        "CONNECTED" -> CoreStatus.activeServerName.ifEmpty {
+                            getString(R.string.vpn_quick_tile_connected)
+                        }
+                        "PAUSED" -> {
+                            val nowSec = System.currentTimeMillis() / 1000L
+                            val until = CoreStatus.pauseUntil
+                            val mins = if (until > nowSec) (((until - nowSec) + 59L) / 60L).toInt().coerceAtLeast(1) else 1
+                            getString(R.string.vpn_quick_tile_paused, mins)
+                        }
+                        else -> null
+                    }
                 }
                 tile.updateTile()
             }
@@ -62,10 +82,16 @@ class VpnQuickTile : TileService() {
                         service.stopTunnel()
                     }
                 }
+                "PAUSED" -> {
+                    if (VpnService.prepare(this) != null) openApp()
+                    else startForegroundService(
+                        Intent(this, NetodeVpnService::class.java).setAction(NetodeVpnService.RESUME_VPN),
+                    )
+                }
                 "STOPPED", "FAILED" -> {
                     if (VpnService.prepare(this) != null) openApp()
                     else startForegroundService(
-                        Intent(this, NetodeVpnService::class.java).setAction(NetodeVpnService.START_QUICK)
+                        Intent(this, NetodeVpnService::class.java).setAction(NetodeVpnService.START_QUICK),
                     )
                 }
             }
@@ -83,7 +109,7 @@ class VpnQuickTile : TileService() {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= 34) {
             startActivityAndCollapse(
-                PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+                PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_IMMUTABLE),
             )
         } else {
             startActivityAndCollapse(intent)

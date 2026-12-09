@@ -13,7 +13,17 @@
     <string name="vpn_notification_starting">Запускаем VPN…</string>
     <string name="vpn_notification_running">Туннель VPN запущен. Доступ в интернет проверяется отдельно.</string>
     <string name="vpn_notification_stopping">Останавливаем VPN…</string>
+    <string name="vpn_notification_paused">VPN на паузе</string>
+    <string name="vpn_notification_paused_minutes">VPN на паузе · ещё %1$d мин</string>
+    <string name="vpn_notification_action_pause">Пауза 5 мин</string>
+    <string name="vpn_notification_action_resume">Включить сейчас</string>
     <string name="vpn_notification_retrying">VPN не подключён. Повторяем попытку…</string>
     <string name="vpn_notification_failed">Не удалось запустить VPN</string>
     <string name="vpn_notification_checking">Проверяем состояние VPN…</string>
+    <string name="vpn_quick_tile_paused">Пауза · %1$d мин</string>
+    <string name="vpn_quick_tile_connected">Подключено</string>
+    <string name="captive_portal_channel">Вход в сеть Wi-Fi</string>
+    <string name="captive_portal_title">Сеть Wi-Fi требует входа</string>
+    <string name="captive_portal_body">Приостановите VPN на несколько минут для входа в сеть. Туннель вернётся автоматически.</string>
+    <string name="captive_portal_action_pause">Приостановить VPN и войти</string>
 </resources>

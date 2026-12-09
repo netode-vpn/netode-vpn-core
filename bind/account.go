@@ -1,5 +1,3 @@
-//go:build engine_singbox
-
 package netapi
 
 import "netode.local/netcore/common/account"

@@ -13,7 +13,7 @@ from sing_tun_candidate import LOCK, PATCHES, ROOT, clean_env, pristine_source, 
 
 MANIFEST = "patches/sing-tun-source.json"
 RECEIPT = "android/libs/netcore-build.properties"
-INPUT_DIRECTORIES = ("api", "bind", "common", "cmd", "upstream", "patches")
+INPUT_DIRECTORIES = ("api", "bind", "common", "cmd", "engine", "tun", "upstream", "patches")
 EXCLUDED = {".git", "build", ".gradle", "__pycache__"}
 REPLACEMENT = "replace github.com/sagernet/sing-tun => ./upstream/sing-tun"
 

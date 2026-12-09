@@ -13,6 +13,7 @@ class ConnectionNotificationStateTest {
     @Test fun startupAndStopRemainDistinct() {
         assertEquals(ConnectionNotificationState.STARTING,ConnectionNotificationState.fromCorePhase("STARTING"))
         assertEquals(ConnectionNotificationState.STOPPING,ConnectionNotificationState.fromCorePhase("STOPPING"))
+        assertEquals(ConnectionNotificationState.PAUSED,ConnectionNotificationState.fromCorePhase("PAUSED"))
     }
     @Test fun unknownInputDoesNotBecomeAConnectedClaim() {
         assertEquals(ConnectionNotificationState.CHECKING,ConnectionNotificationState.fromCorePhase("STOPPED"))

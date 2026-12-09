@@ -79,7 +79,7 @@ func TestIPDestinationRulesSingBox(t *testing.T) {
 			want    string
 		}{
 			{"192.0.2.31", 443, "tcp", "local-ip-direct"},
-			{"192.0.2.31", 53, "udp", "proxy"},
+			{"192.0.2.31", 53, "udp", "hijack-dns"},
 			{"192.0.2.31", 853, "tcp", "proxy"},
 			{"192.0.2.31", 853, "udp", "proxy"},
 			{"198.18.2.31", 443, "tcp", "reject"},

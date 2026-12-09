@@ -67,7 +67,7 @@ internal object CoreNetworkSettings {
         val saved = expected(context, params)
         val service = CoreStatus.activeService
         val active = service?.activeNetworkSettings()?.first
-        check(service != null && active != null && CoreStatus.savedProfileActive) { "APP_ROUTING_REQUIRES_STOP" }
+        check(service != null && active != null && (CoreStatus.savedProfileActive || CoreStatus.classicProfileActive)) { "APP_ROUTING_REQUIRES_STOP" }
         if (saved.revision != active) {
             check(service.protectionStatus().optBoolean("lockdown_enabled")) { "APP_ROUTING_REQUIRES_LOCKDOWN" }
             check(!CoreServers.summary(context).getBoolean("busy")) { "APP_ROUTING_BUSY" }

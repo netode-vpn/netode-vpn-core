@@ -58,8 +58,14 @@ type State struct {
 	RoutingPreset    *SavedProfile         `json:"routing_preset,omitempty"`
 	ReviewedPreset   *SavedProfile         `json:"reviewed_routing_preset,omitempty"`
 	SelectedPreset   *SavedProfile         `json:"selected_routing_preset,omitempty"`
-	UpdateManifest   *SavedProfile         `json:"update_manifest,omitempty"`
-	UpdatePolicy     *SavedProfile         `json:"update_policy,omitempty"`
+	UpdateManifest         *SavedProfile        `json:"update_manifest,omitempty"`
+	UpdatePolicy           *SavedProfile        `json:"update_policy,omitempty"`
+	Pause                  *PauseState          `json:"pause,omitempty"`
+	ClassicActiveProfileID string               `json:"classic_active_profile_id,omitempty"`
+	ClassicPrefs           []ClassicPreferences `json:"classic_prefs,omitempty"`
+	ExpertSettings         *ExpertSettings      `json:"expert_settings,omitempty"`
+	Telemetry              *TelemetryState      `json:"telemetry,omitempty"`
+	Emergency              *EmergencyState      `json:"emergency,omitempty"`
 }
 
 // Local intent, authenticated by the platform store; never supplied by a mirror.
@@ -144,7 +150,7 @@ func ParseRequest(raw []byte) (Request, error) {
 			Index    *int   `json:"index"`
 		}
 		if envelope.ExactMembers(r.Params, "revision", "index") != nil || envelope.DecodeStrict(r.Params, &p) != nil ||
-			!profile.ValidID(p.Revision) || p.Index == nil || *p.Index < 0 || *p.Index >= 64 {
+			!profile.ValidID(p.Revision) || p.Index == nil || *p.Index < 0 || *p.Index >= MaxClassicServers {
 			return r, ErrRequest
 		}
 	case "session_selection_status":
@@ -457,6 +463,12 @@ func ParseRequest(raw []byte) (Request, error) {
 			}
 		}
 	default:
+		if handled, err := parseV1FrozenRequest(r.Op, r.Params); handled {
+			if err != nil {
+				return r, err
+			}
+			return r, nil
+		}
 		return r, ErrRequest
 	}
 	return r, nil
@@ -510,7 +522,18 @@ func read(raw []byte, pin trust.Root) (State, map[uint64]trust.Root, error) {
 	if s.Recovery != nil && (len(s.Recovery.EndpointID) < 1 || len(s.Recovery.EndpointID) > 64) {
 		return s, nil, ErrState
 	}
-	if len(s.Selections) > 8 {
+	if len(s.Selections) > 8 || len(s.ClassicPrefs) > 32 {
+		return s, nil, ErrState
+	}
+	for _, cp := range s.ClassicPrefs {
+		if !validClassicPreferences(cp) {
+			return s, nil, ErrState
+		}
+	}
+	if s.ClassicActiveProfileID != "" && !profile.ValidID(s.ClassicActiveProfileID) {
+		return s, nil, ErrState
+	}
+	if s.ExpertSettings != nil && !validPinnedProtocol(s.ExpertSettings.PinnedProtocol) {
 		return s, nil, ErrState
 	}
 	if s.SessionSelection != nil && (!validSessionSelection(*s.SessionSelection) || s.Profile == nil) {
@@ -1043,7 +1066,15 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		}
 		result.Response.Data = map[string]any{"edge_ids": ids, "fresh_at": s.Bootstrap.FreshAt}
 	default:
-		return Result{}, ErrRequest
+		if handled, changed, data, err := applyV1FrozenRequest(&s, roots, current, r, n); handled {
+			if err != nil {
+				return Result{}, err
+			}
+			mutated = changed
+			result.Response.Data = data
+		} else {
+			return Result{}, ErrRequest
+		}
 	}
 	if mutated {
 		s.Clock = advance(s.Clock, sample, n)
@@ -1075,6 +1106,14 @@ func Code(err error) string {
 		return "CACHE_INVALID"
 	case errors.Is(err, fetch.ErrPolicy):
 		return "FETCH_POLICY_REJECTED"
+	case errors.Is(err, trust.ErrEmergencyInvalid):
+		return "EMERGENCY_CODE_INVALID"
+	case errors.Is(err, trust.ErrEmergencyExpired):
+		return "EMERGENCY_CODE_EXPIRED"
+	case errors.Is(err, trust.ErrEmergencySignature):
+		return "EMERGENCY_CODE_SIGNATURE_FAILED"
+	case errors.Is(err, ErrTelemetryDisabled):
+		return "TELEMETRY_DISABLED"
 	default:
 		return "INVALID_REQUEST"
 	}

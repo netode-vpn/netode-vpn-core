@@ -51,20 +51,38 @@ func (rules *domainRules) add(rule DestinationRule) {
 func (rules domainRules) empty() bool { return rules.vpn.empty() && rules.direct.empty() }
 
 func applyDomainRules(root map[string]json.RawMessage, existing []json.RawMessage, rules domainRules, vpn4 []string) ([]json.RawMessage, error) {
-	// Retain the classic profile's bootstrap transport for the node hostname.
+	// Retain the profile's bootstrap transport for the node hostname.
 	dns := make(map[string]json.RawMessage)
 	var servers []json.RawMessage
+	hasVPNResolver := false
+	hasFakeResolver := false
 	if raw := root["dns"]; raw != nil {
-		if json.Unmarshal(raw, &dns) != nil || len(dns) != 1 ||
-			json.Unmarshal(dns["servers"], &servers) != nil || len(servers) != 1 {
+		if json.Unmarshal(raw, &dns) != nil || json.Unmarshal(dns["servers"], &servers) != nil || len(servers) == 0 {
 			return nil, ErrTunnelRouting
 		}
+		for _, s := range servers {
+			var meta struct {
+				Tag string `json:"tag"`
+			}
+			if json.Unmarshal(s, &meta) == nil {
+				if meta.Tag == domainResolver {
+					hasVPNResolver = true
+				}
+				if meta.Tag == fakeResolver {
+					hasFakeResolver = true
+				}
+			}
+		}
 	}
-	servers = append(servers,
-		json.RawMessage(`{"type":"https","tag":"`+domainResolver+`","server":"1.1.1.1","path":"/dns-query","detour":"proxy","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}`),
-	)
+	if !hasVPNResolver {
+		servers = append(servers,
+			json.RawMessage(`{"type":"https","tag":"`+domainResolver+`","server":"1.1.1.1","path":"/dns-query","detour":"proxy","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}`),
+		)
+	}
 	if !rules.empty() {
-		servers = append(servers, json.RawMessage(`{"type":"fakeip","tag":"`+fakeResolver+`","inet4_range":"`+fakeIPv4+`"}`))
+		if !hasFakeResolver {
+			servers = append(servers, json.RawMessage(`{"type":"fakeip","tag":"`+fakeResolver+`","inet4_range":"`+fakeIPv4+`"}`))
+		}
 		names := domainSet{
 			exact:    append(append([]string(nil), rules.vpn.exact...), rules.direct.exact...),
 			suffixes: append(append([]string(nil), rules.vpn.suffixes...), rules.direct.suffixes...),
@@ -76,10 +94,28 @@ func applyDomainRules(root map[string]json.RawMessage, existing []json.RawMessag
 			"query_type": []string{"AAAA", "HTTPS", "SVCB", "ANY"}, "action": "predefined", "rcode": "NOERROR",
 		})...)
 		dns["rules"], _ = json.Marshal(dnsRules)
-		if root["experimental"] != nil {
+		const expectedExperimental = `{"cache_file":{"enabled":true,"path":"netode-destination-fakeip-v1.db","store_fakeip":true}}`
+		if root["experimental"] != nil && string(root["experimental"]) != expectedExperimental {
 			return nil, ErrTunnelRouting
 		}
-		root["experimental"] = json.RawMessage(`{"cache_file":{"enabled":true,"path":"netode-destination-fakeip-v1.db","store_fakeip":true}}`)
+		root["experimental"] = json.RawMessage(expectedExperimental)
+	} else {
+		// In strict mode (no domain rules), strip any non-bootstrap fakeip rules if present.
+		delete(dns, "rules")
+		if hasFakeResolver {
+			filtered := make([]json.RawMessage, 0, len(servers))
+			for _, s := range servers {
+				var meta struct {
+					Tag string `json:"tag"`
+				}
+				if json.Unmarshal(s, &meta) == nil && meta.Tag == fakeResolver {
+					continue
+				}
+				filtered = append(filtered, s)
+			}
+			servers = filtered
+		}
+		delete(root, "experimental")
 	}
 	dns["servers"], _ = json.Marshal(servers)
 	dns["final"] = json.RawMessage(`"` + domainResolver + `"`)

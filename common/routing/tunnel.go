@@ -100,12 +100,37 @@ func applyTunnelRules(config string, rules []DestinationRule, strict bool, prese
 		json.Unmarshal(root["route"], &route) != nil ||
 		string(route["final"]) != `"proxy"` || string(route["auto_detect_interface"]) != "true" ||
 		json.Unmarshal(route["rules"], &savedRules) != nil || savedRules == nil ||
-		json.Unmarshal(root["outbounds"], &outbounds) != nil || len(outbounds) != 1 {
+		json.Unmarshal(root["outbounds"], &outbounds) != nil || len(outbounds) < 1 {
 		return "", ErrTunnelRouting
 	}
 	var proxy struct{ Tag string }
 	if json.Unmarshal(outbounds[0], &proxy) != nil || proxy.Tag != "proxy" {
 		return "", ErrTunnelRouting
+	}
+	if strict && len(outbounds) > 1 {
+		filtered := make([]json.RawMessage, 0, len(outbounds))
+		for _, rawOB := range outbounds {
+			var ob struct {
+				Type string `json:"type"`
+				Tag  string `json:"tag"`
+			}
+			if json.Unmarshal(rawOB, &ob) == nil && ob.Type == "direct" {
+				continue
+			}
+			filtered = append(filtered, rawOB)
+		}
+		outbounds = filtered
+		filteredRules := make([]json.RawMessage, 0, len(savedRules))
+		for _, rawRule := range savedRules {
+			var r struct {
+				Outbound string `json:"outbound"`
+			}
+			if json.Unmarshal(rawRule, &r) == nil && (r.Outbound == "direct" || r.Outbound == directOutbound || r.Outbound == "local-network") {
+				continue
+			}
+			filteredRules = append(filteredRules, rawRule)
+		}
+		savedRules = filteredRules
 	}
 
 	if len(direct6) != 0 {

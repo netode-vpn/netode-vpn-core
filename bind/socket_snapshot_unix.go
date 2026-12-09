@@ -1,4 +1,4 @@
-//go:build engine_singbox && (android || linux)
+//go:build android || linux
 
 package netapi
 

@@ -1,0 +1,503 @@
+//go:build engine_xray
+
+// Package xray implements the engine.Engine adapter backed by Xray-core (MPL-2.0)
+// and the pure Apache-2.0 netcore/tun gVisor adapter.
+//
+// Zero external inbounds, zero API/gRPC listeners, zero direct GPL imports.
+package xray
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/miekg/dns"
+	"github.com/xtls/xray-core/core"
+	xnet "github.com/xtls/xray-core/common/net"
+	xdns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
+
+	// Register strictly client-side Xray core features (NO commander/api, NO reverse,
+	// NO socks/http/dokodemo inbounds, NO shadowsocks_2022).
+	_ "github.com/xtls/xray-core/app/dispatcher"
+	_ "github.com/xtls/xray-core/app/dns"
+	_ "github.com/xtls/xray-core/app/dns/fakedns"
+	_ "github.com/xtls/xray-core/app/log"
+	_ "github.com/xtls/xray-core/app/policy"
+	_ "github.com/xtls/xray-core/app/proxyman/inbound"
+	_ "github.com/xtls/xray-core/app/proxyman/outbound"
+	_ "github.com/xtls/xray-core/app/router"
+	_ "github.com/xtls/xray-core/proxy/blackhole"
+	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/hysteria"
+	_ "github.com/xtls/xray-core/proxy/shadowsocks"
+	_ "github.com/xtls/xray-core/proxy/trojan"
+	_ "github.com/xtls/xray-core/proxy/vless/outbound"
+	_ "github.com/xtls/xray-core/proxy/vmess/outbound"
+	_ "github.com/xtls/xray-core/proxy/wireguard"
+	_ "github.com/xtls/xray-core/transport/internet/finalmask/salamander"
+	_ "github.com/xtls/xray-core/transport/internet/grpc"
+	_ "github.com/xtls/xray-core/transport/internet/httpupgrade"
+	_ "github.com/xtls/xray-core/transport/internet/hysteria"
+	_ "github.com/xtls/xray-core/transport/internet/reality"
+	_ "github.com/xtls/xray-core/transport/internet/splithttp"
+	_ "github.com/xtls/xray-core/transport/internet/tagged/taggedimpl"
+	_ "github.com/xtls/xray-core/transport/internet/tcp"
+	_ "github.com/xtls/xray-core/transport/internet/tls"
+	_ "github.com/xtls/xray-core/transport/internet/udp"
+	_ "github.com/xtls/xray-core/transport/internet/websocket"
+
+	"netode.local/netcore/engine"
+	"netode.local/netcore/tun"
+)
+
+func init() {
+	engine.Register("xray", func() engine.Engine { return New() })
+}
+
+var (
+	protectHookMu     sync.RWMutex
+	activeProtectHook engine.PlatformHooks
+	registerCtrlOnce  sync.Once
+)
+
+func installGlobalProtectController(hooks engine.PlatformHooks) {
+	protectHookMu.Lock()
+	activeProtectHook = hooks
+	protectHookMu.Unlock()
+
+	registerCtrlOnce.Do(func() {
+		_ = internet.RegisterDialerController(func(_, _ string, conn syscall.RawConn) error {
+			protectHookMu.RLock()
+			h := activeProtectHook
+			protectHookMu.RUnlock()
+			if h == nil {
+				return nil
+			}
+			var protectErr error
+			if ctrlErr := conn.Control(func(fd uintptr) {
+				protectErr = h.ProtectFD(int32(fd))
+			}); ctrlErr != nil {
+				return ctrlErr
+			}
+			return protectErr
+		})
+	})
+}
+
+type Engine struct {
+	mu             sync.Mutex
+	instance       *core.Instance
+	tunStack       *tun.Stack
+	cancelStats    context.CancelFunc
+	connectedSince time.Time
+	activeProtocol engine.ProtocolKind
+	uplinkBytes    atomic.Uint64
+	downlinkBytes  atomic.Uint64
+	uplinkBps      atomic.Uint64
+	downlinkBps    atomic.Uint64
+}
+
+func New() *Engine {
+	return &Engine{}
+}
+
+func (e *Engine) Name() string { return "xray" }
+
+func (e *Engine) Version() string { return core.Version() }
+
+func (e *Engine) Caps() engine.EngineCaps {
+	return engine.EngineCaps{
+		Name:    "xray",
+		Version: core.Version(),
+		License: "MPL-2.0",
+		Protocols: []engine.ProtocolKind{
+			engine.ProtocolVLESSRealityTCP,
+			engine.ProtocolVLESSRealityXHTTP,
+			engine.ProtocolHysteria2,
+			engine.ProtocolVLESS,
+			engine.ProtocolVMess,
+			engine.ProtocolTrojan,
+			engine.ProtocolShadowsocks,
+			engine.ProtocolWireGuard,
+		},
+		Transports: []engine.TransportKind{
+			engine.TransportTCP,
+			engine.TransportWS,
+			engine.TransportGRPC,
+			engine.TransportHTTPUpgrade,
+			engine.TransportXHTTP,
+			engine.TransportH2,
+			engine.TransportUDP,
+		},
+		SupportsFakeIP:    true,
+		SupportsGVisor:    true,
+		SupportsShadowTLS: false, // D5: ShadowTLS unavailable on Xray
+		SupportsWireGuard: true,
+	}
+}
+
+func (e *Engine) SupportedProtocols() []engine.ProtocolKind {
+	return e.Caps().Protocols
+}
+
+func (e *Engine) ComposeConfig(cfg engine.NeutralConfig) ([]byte, error) {
+	return composeXrayConfig(cfg)
+}
+
+func (e *Engine) Start(ctx context.Context, tunDev engine.TunDevice, cfg engine.NeutralConfig, hooks engine.PlatformHooks) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.instance != nil {
+		return engine.ErrAlreadyRunning
+	}
+	if tunDev.FD < 0 {
+		return engine.ErrInvalidTunDevice
+	}
+	if tunDev.MTU > 0 {
+		cfg.MTU = tunDev.MTU
+	}
+	if tunDev.Inet4Address != "" {
+		cfg.TunAddress = tunDev.Inet4Address
+	}
+
+	rawJSON, err := composeXrayConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if hooks != nil {
+		hooks.OnStageChanged(engine.StageEstablishingTUN)
+	}
+	installGlobalProtectController(hooks)
+
+	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON))
+	clear(rawJSON)
+	if err != nil {
+		return fmt.Errorf("%w: xray config load failed: %v", engine.ErrInvalidConfig, err)
+	}
+	instance, err := core.New(pbCfg)
+	if err != nil {
+		return fmt.Errorf("xray core init failed: %w", err)
+	}
+	if err := instance.Start(); err != nil {
+		_ = instance.Close()
+		return fmt.Errorf("xray core start failed: %w", err)
+	}
+
+	handler := &xrayTunHandler{
+		instance:   instance,
+		rejectIPv6: cfg.Routing.RejectIPv6,
+	}
+	mtu := cfg.MTU
+	if mtu == 0 {
+		mtu = engine.DefaultMTU
+	}
+	tunStack, err := tun.NewFromFD(tunDev.FD, tun.Options{
+		MTU:          uint32(mtu),
+		Inet4Address: cfg.TunAddress,
+		RejectIPv6:   cfg.Routing.RejectIPv6,
+	}, handler)
+	if err != nil {
+		_ = instance.Close()
+		return err
+	}
+
+	e.uplinkBytes.Store(0)
+	e.downlinkBytes.Store(0)
+	e.uplinkBps.Store(0)
+	e.downlinkBps.Store(0)
+
+	statsCtx, cancelStats := context.WithCancel(context.Background())
+	e.instance = instance
+	e.tunStack = tunStack
+	e.cancelStats = cancelStats
+	e.connectedSince = time.Now().UTC()
+	e.activeProtocol = cfg.Outbound.Protocol
+	go e.sampleRates(statsCtx, tunStack)
+
+	if hooks != nil {
+		hooks.OnStageChanged(engine.StageConnected)
+	}
+	return nil
+}
+
+func (e *Engine) sampleRates(ctx context.Context, st *tun.Stack) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var prevUp, prevDown uint64
+	for {
+		select {
+		case <-ctx.Done():
+			e.uplinkBps.Store(0)
+			e.downlinkBps.Store(0)
+			return
+		case <-ticker.C:
+			curUp, curDown := st.Stats()
+			e.uplinkBytes.Store(curUp)
+			e.downlinkBytes.Store(curDown)
+			if curUp >= prevUp {
+				e.uplinkBps.Store((curUp - prevUp) * 8)
+			}
+			if curDown >= prevDown {
+				e.downlinkBps.Store((curDown - prevDown) * 8)
+			}
+			prevUp = curUp
+			prevDown = curDown
+		}
+	}
+}
+
+func (e *Engine) Stop() error {
+	e.mu.Lock()
+	instance := e.instance
+	st := e.tunStack
+	cancel := e.cancelStats
+	e.instance = nil
+	e.tunStack = nil
+	e.cancelStats = nil
+	e.connectedSince = time.Time{}
+	e.activeProtocol = ""
+	e.uplinkBps.Store(0)
+	e.downlinkBps.Store(0)
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var firstErr error
+	if st != nil {
+		if err := st.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if instance != nil {
+		if err := instance.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (e *Engine) Stats() engine.Stats {
+	e.mu.Lock()
+	since := e.connectedSince
+	proto := e.activeProtocol
+	e.mu.Unlock()
+	return engine.Stats{
+		UplinkBps:      e.uplinkBps.Load(),
+		DownlinkBps:    e.downlinkBps.Load(),
+		UplinkBytes:    e.uplinkBytes.Load(),
+		DownlinkBytes:  e.downlinkBytes.Load(),
+		ConnectedSince: since,
+		ActiveProtocol: proto,
+		EngineName:     "xray",
+	}
+}
+
+func (e *Engine) DialOutbound(ctx context.Context, outbound engine.OutboundSpec, targetAddr string, hooks engine.PlatformHooks) (net.Conn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	dest, err := parseXrayDest(xnet.Network_TCP, targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := startEphemeralXray(outbound, hooks)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := core.Dial(ctx, inst, dest)
+	if err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	return &ephemeralXrayConn{Conn: conn, inst: inst}, nil
+}
+
+func (e *Engine) DialPacketOutbound(ctx context.Context, outbound engine.OutboundSpec, targetAddr string, hooks engine.PlatformHooks) (net.PacketConn, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if _, err := parseXrayDest(xnet.Network_UDP, targetAddr); err != nil {
+		return nil, err
+	}
+	inst, err := startEphemeralXray(outbound, hooks)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := core.DialUDP(ctx, inst)
+	if err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	return &ephemeralXrayPacketConn{PacketConn: pc, inst: inst}, nil
+}
+
+func startEphemeralXray(outbound engine.OutboundSpec, hooks engine.PlatformHooks) (*core.Instance, error) {
+	raw, err := composeSingleOutboundXrayConfig(outbound)
+	if err != nil {
+		return nil, err
+	}
+	installGlobalProtectController(hooks)
+	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+	clear(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", engine.ErrInvalidConfig, err)
+	}
+	inst, err := core.New(pbCfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := inst.Start(); err != nil {
+		_ = inst.Close()
+		return nil, err
+	}
+	return inst, nil
+}
+
+func parseXrayDest(network xnet.Network, targetAddr string) (xnet.Destination, error) {
+	host, portStr, err := net.SplitHostPort(targetAddr)
+	if err != nil {
+		return xnet.Destination{}, fmt.Errorf("%w: invalid target %q", engine.ErrInvalidConfig, targetAddr)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return xnet.Destination{}, fmt.Errorf("%w: invalid target port %q", engine.ErrInvalidConfig, portStr)
+	}
+	return xnet.Destination{
+		Network: network,
+		Address: xnet.ParseAddress(host),
+		Port:    xnet.Port(port),
+	}, nil
+}
+
+type ephemeralXrayConn struct {
+	net.Conn
+	once sync.Once
+	inst *core.Instance
+}
+
+func (c *ephemeralXrayConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { _ = c.inst.Close() })
+	return err
+}
+
+type ephemeralXrayPacketConn struct {
+	net.PacketConn
+	once sync.Once
+	inst *core.Instance
+}
+
+func (c *ephemeralXrayPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.once.Do(func() { _ = c.inst.Close() })
+	return err
+}
+
+// xrayTunHandler bridges netcore/tun gVisor streams and FakeIP DNS directly into Xray's core dispatcher.
+type xrayTunHandler struct {
+	instance   *core.Instance
+	rejectIPv6 bool
+}
+
+func (h *xrayTunHandler) resolveTarget(dstAddr string) (xnet.Address, xnet.Port, error) {
+	host, portStr, err := net.SplitHostPort(dstAddr)
+	if err != nil {
+		return nil, 0, err
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return nil, 0, fmt.Errorf("invalid port %q", portStr)
+	}
+	// Recover original domain name from Xray's FakeDNS engine when destination is inside 198.18.0.0/15!
+	if ip, parseErr := netip.ParseAddr(host); parseErr == nil && netip.MustParsePrefix(engine.DefaultFakeIPv4Range).Contains(ip) {
+		if fde, ok := h.instance.GetFeature((*xdns.FakeDNSEngine)(nil)).(xdns.FakeDNSEngine); ok && fde != nil {
+			if domain := fde.GetDomainFromFakeDNS(xnet.ParseAddress(host)); domain != "" {
+				return xnet.DomainAddress(domain), xnet.Port(port), nil
+			}
+		}
+	}
+	return xnet.ParseAddress(host), xnet.Port(port), nil
+}
+
+func (h *xrayTunHandler) DialTCP(ctx context.Context, dstAddr string) (net.Conn, error) {
+	addr, port, err := h.resolveTarget(dstAddr)
+	if err != nil {
+		return nil, err
+	}
+	return core.Dial(ctx, h.instance, xnet.Destination{
+		Network: xnet.Network_TCP,
+		Address: addr,
+		Port:    port,
+	})
+}
+
+func (h *xrayTunHandler) DialUDP(ctx context.Context, dstAddr string) (net.PacketConn, error) {
+	if _, _, err := h.resolveTarget(dstAddr); err != nil {
+		return nil, err
+	}
+	return core.DialUDP(ctx, h.instance)
+}
+
+func (h *xrayTunHandler) HandleDNS(_ context.Context, query []byte) ([]byte, error) {
+	req := new(dns.Msg)
+	if err := req.Unpack(query); err != nil {
+		return nil, err
+	}
+	resp := new(dns.Msg)
+	resp.SetReply(req)
+	resp.RecursionAvailable = true
+
+	if len(req.Question) == 0 {
+		return resp.Pack()
+	}
+	q := req.Question[0]
+	domain := strings.TrimSuffix(strings.ToLower(q.Name), ".")
+
+	// Suppress AAAA/HTTPS/SVCB when IPv6 is rejected so clients reliably use FakeIP A records.
+	if h.rejectIPv6 && (q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB) {
+		return resp.Pack()
+	}
+
+	if q.Qtype == dns.TypeA {
+		if fde, ok := h.instance.GetFeature((*xdns.FakeDNSEngine)(nil)).(xdns.FakeDNSEngine); ok && fde != nil {
+			addrs := fde.GetFakeIPForDomain(domain)
+			for _, a := range addrs {
+				if ip4 := a.IP().To4(); ip4 != nil {
+					resp.Answer = append(resp.Answer, &dns.A{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+						A:   ip4,
+					})
+				}
+			}
+			if len(resp.Answer) > 0 {
+				return resp.Pack()
+			}
+		}
+		if client, ok := h.instance.GetFeature(xdns.ClientType()).(xdns.Client); ok && client != nil {
+			ips, _, err := client.LookupIP(domain, xdns.IPOption{IPv4Enable: true, IPv6Enable: false, FakeEnable: true})
+			if err == nil {
+				for _, ip := range ips {
+					if ip4 := ip.To4(); ip4 != nil {
+						resp.Answer = append(resp.Answer, &dns.A{
+							Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+							A:   ip4,
+						})
+					}
+				}
+			}
+		}
+	}
+	return resp.Pack()
+}

@@ -127,7 +127,7 @@ internal object CoreAppRouting {
         val partial=next.mode=="only"||next.mode=="except"&&next.packages.isNotEmpty()
         check(!partial||protection?.optBoolean("lockdown_enabled")!=true||params.getBoolean("confirm_lockdown")) {"APP_ROUTING_CONFIRM_LOCKDOWN"}
         check(!now||protection?.optBoolean("lockdown_enabled")==true) {"APP_ROUTING_REQUIRES_LOCKDOWN"}
-        check(!now||service!=null&&CoreStatus.savedProfileActive&&CoreStatus.endpointID!=null) {"APP_ROUTING_REQUIRES_STOP"}
+        check(!now||service!=null&&(CoreStatus.savedProfileActive&&CoreStatus.endpointID!=null||CoreStatus.classicProfileActive&&CoreStatus.activeClassicTarget!=null)) {"APP_ROUTING_REQUIRES_STOP"}
         if(changed) {
             CoreServers.cancelAll()
             runBlocking {store(context).update {raw ->

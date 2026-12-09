@@ -1,24 +1,28 @@
-//go:build engine_singbox
-
-// Package netapi is the narrow Android binding. The sing-box engine is also
-// bound in the same AAR, but its classes are used only by the GPL service module.
+// Package netapi is the narrow cross-engine Android/mobile binding.
+// Concrete engine implementations are selected via build tags
+// (engine_singbox vs engine_xray) in bind/engine_singbox.go and bind/engine_xray.go.
 package netapi
 
 import (
 	"encoding/json"
 	"errors"
+
 	"netode.local/netcore/common/cache"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
-
-	_ "github.com/sagernet/gomobile/bind"
-	"github.com/sagernet/sing-box/experimental/libbox"
+	"netode.local/netcore/engine"
 )
 
 func ComposeLabProfile(raw []byte) (string, error) { return profile.ComposeLab(raw) }
 
-func Version() string { return libbox.Version() }
+func Version() string {
+	eng, err := engine.Default()
+	if err != nil {
+		return ""
+	}
+	return eng.Version()
+}
 
 func ValidateCoreRequest(raw []byte) ([]byte, error) {
 	request, err := cache.ParseRequest(raw)
@@ -27,6 +31,7 @@ func ValidateCoreRequest(raw []byte) ([]byte, error) {
 	}
 	return json.Marshal(request)
 }
+
 func CoreTransaction(state, request, pinnedRoot, sessionScope, clock []byte) ([]byte, error) {
 	root, err := trust.DecodeRoot(pinnedRoot)
 	if err != nil {
@@ -43,4 +48,5 @@ func CoreTransaction(state, request, pinnedRoot, sessionScope, clock []byte) ([]
 	}
 	return json.Marshal(result)
 }
+
 func CacheScopeTag(raw []byte) ([]byte, error) { return cache.ScopeTag(raw) }

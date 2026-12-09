@@ -47,5 +47,6 @@
             android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn recovery" />
         </service>
+        <receiver android:name=".VpnPauseAlarmReceiver" android:process=":vpn" android:exported="false" />
     </application>
 </manifest>

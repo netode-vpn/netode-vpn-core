@@ -1,5 +1,3 @@
-//go:build engine_singbox
-
 package netapi
 
 import (
@@ -7,32 +5,34 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"sync"
-	"syscall"
 	"time"
 
-	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/include"
-	boxlog "github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common/control"
-	singjson "github.com/sagernet/sing/common/json"
-	M "github.com/sagernet/sing/common/metadata"
-	"github.com/sagernet/sing/service"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/subscription"
+	"netode.local/netcore/engine"
+)
+
+const (
+	classicBatchMaxHosts = 10
+	classicBatchCooldown = 5 * time.Minute
+)
+
+var (
+	classicBatchCooldownMu  sync.Mutex
+	classicBatchLastByNet   = map[string]time.Time{}
+	ErrClassicBatchCooldown = errors.New("RATE_LIMITED")
 )
 
 type ClassicProbeSession struct {
 	mu       sync.Mutex
 	ctx      context.Context
 	cancel   context.CancelFunc
-	outbound map[string]any
+	spec     *engine.OutboundSpec
 	platform FetchPlatform
 }
 
@@ -40,31 +40,29 @@ func NewClassicProbeSession(raw []byte, index int, platform FetchPlatform) (*Cla
 	if platform == nil {
 		return nil, fetch.ErrPolicy
 	}
-	outbound, err := subscription.ImportOutbound(raw, index)
+	spec, err := subscription.ImportOutboundSpec(raw, index)
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &ClassicProbeSession{ctx: ctx, cancel: cancel, outbound: outbound, platform: platform}, nil
+	return &ClassicProbeSession{ctx: ctx, cancel: cancel, spec: &spec, platform: platform}, nil
 }
 
 func (s *ClassicProbeSession) Cancel() {
 	s.cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	clear(s.outbound)
-	s.outbound = nil
+	s.spec = nil
 }
 
 func (s *ClassicProbeSession) Run() string {
 	s.mu.Lock()
-	outbound := s.outbound
-	s.outbound = nil
+	spec := s.spec
+	s.spec = nil
 	s.mu.Unlock()
-	if outbound == nil {
+	if spec == nil {
 		return "PROBE_CANCELLED"
 	}
-	defer clear(outbound)
 	defer s.Cancel()
 	ctx, stop := context.WithTimeout(s.ctx, 9*time.Second)
 	defer stop()
@@ -72,67 +70,223 @@ func (s *ClassicProbeSession) Run() string {
 	if !roots.AppendCertsFromPEM([]byte(s.platform.Certificates())) {
 		return "FETCH_TRUST_UNAVAILABLE"
 	}
-	server := outbound["server"].(string)
+	code, _ := probeSingleClassicSpec(ctx, s.ctx, *spec, s.platform, roots)
+	return code
+}
+
+// ClassicBatchProbeItem reports one server's result in a sequential batch URL-test.
+type ClassicBatchProbeItem struct {
+	Index   int    `json:"index"`
+	Code    string `json:"code"`
+	RTTMs   *int   `json:"rtt_ms"`
+	Quality string `json:"quality"` // "fast" | "slow" | "fail" | "none"
+}
+
+type ClassicBatchProbeResult struct {
+	State         string                  `json:"state"`
+	CheckedCount  int                     `json:"checked_count"`
+	TotalCount    int                     `json:"total_count"`
+	RetryAfterSec int                     `json:"retry_after_sec"`
+	Results       []ClassicBatchProbeItem `json:"results"`
+}
+
+// ClassicBatchProbeSession executes a sequential batch URL-test of <= 10 classic servers
+// via Engine.DialOutbound with a 5-minute per-network cooldown.
+type ClassicBatchProbeSession struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	cancel   context.CancelFunc
+	ran      bool
+	indices  []int
+	specs    []engine.OutboundSpec
+	netKey   string
+	platform FetchPlatform
+}
+
+// CheckClassicBatchCooldown reports remaining cooldown seconds for the given network signature.
+func CheckClassicBatchCooldown(networkSig string, now time.Time) int {
+	if networkSig == "" {
+		networkSig = "default"
+	}
+	classicBatchCooldownMu.Lock()
+	defer classicBatchCooldownMu.Unlock()
+	last, ok := classicBatchLastByNet[networkSig]
+	if !ok {
+		return 0
+	}
+	rem := classicBatchCooldown - now.Sub(last)
+	if rem <= 0 {
+		return 0
+	}
+	return int((rem + time.Second - 1) / time.Second)
+}
+
+func NewClassicBatchProbeSession(raw []byte, indicesRaw []byte, networkSig string, platform FetchPlatform) (*ClassicBatchProbeSession, error) {
+	if platform == nil {
+		return nil, fetch.ErrPolicy
+	}
+	var indices []int
+	if err := json.Unmarshal(indicesRaw, &indices); err != nil || len(indices) < 1 || len(indices) > classicBatchMaxHosts {
+		return nil, fetch.ErrPolicy
+	}
+	parsed, err := subscription.ParseImport(raw)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[int]bool, len(indices))
+	specs := make([]engine.OutboundSpec, 0, len(indices))
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(parsed.Endpoints) || seen[idx] {
+			return nil, fetch.ErrPolicy
+		}
+		seen[idx] = true
+		specs = append(specs, parsed.Endpoints[idx].Spec)
+	}
+	if networkSig == "" {
+		networkSig = "default"
+	}
+	if CheckClassicBatchCooldown(networkSig, time.Now()) > 0 {
+		return nil, ErrClassicBatchCooldown
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &ClassicBatchProbeSession{
+		ctx:      ctx,
+		cancel:   cancel,
+		indices:  indices,
+		specs:    specs,
+		netKey:   networkSig,
+		platform: platform,
+	}, nil
+}
+
+func (s *ClassicBatchProbeSession) Cancel() {
+	s.cancel()
+}
+
+func (s *ClassicBatchProbeSession) Run() ([]byte, error) {
+	s.mu.Lock()
+	if s.ran {
+		s.mu.Unlock()
+		return nil, errors.New("PROBE_ALREADY_RUN")
+	}
+	s.ran = true
+	s.mu.Unlock()
+	defer s.Cancel()
+
+	now := time.Now()
+	if rem := CheckClassicBatchCooldown(s.netKey, now); rem > 0 {
+		return json.Marshal(ClassicBatchProbeResult{
+			State:         "failed",
+			TotalCount:    len(s.indices),
+			RetryAfterSec: rem,
+			Results:       []ClassicBatchProbeItem{},
+		})
+	}
+	classicBatchCooldownMu.Lock()
+	classicBatchLastByNet[s.netKey] = now
+	classicBatchCooldownMu.Unlock()
+
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(s.platform.Certificates())) {
+		return json.Marshal(ClassicBatchProbeResult{
+			State:      "failed",
+			TotalCount: len(s.indices),
+			Results:    []ClassicBatchProbeItem{},
+		})
+	}
+
+	out := ClassicBatchProbeResult{
+		State:      "done",
+		TotalCount: len(s.indices),
+		Results:    make([]ClassicBatchProbeItem, 0, len(s.indices)),
+	}
+	for i, spec := range s.specs {
+		if s.ctx.Err() != nil {
+			out.State = "cancelled"
+			break
+		}
+		itemCtx, stop := context.WithTimeout(s.ctx, 6*time.Second)
+		code, rtt := probeSingleClassicSpec(itemCtx, s.ctx, spec, s.platform, roots)
+		stop()
+		quality := "fail"
+		var rttPtr *int
+		if code == "OK" {
+			ms := int(rtt.Milliseconds())
+			rttPtr = &ms
+			if ms <= 450 {
+				quality = "fast"
+			} else {
+				quality = "slow"
+			}
+		} else if code == "PROBE_CANCELLED" {
+			out.State = "cancelled"
+			break
+		}
+		out.CheckedCount++
+		out.Results = append(out.Results, ClassicBatchProbeItem{
+			Index:   s.indices[i],
+			Code:    code,
+			RTTMs:   rttPtr,
+			Quality: quality,
+		})
+	}
+	return json.Marshal(out)
+}
+
+func probeSingleClassicSpec(ctx, rootCtx context.Context, spec engine.OutboundSpec, platform FetchPlatform, roots *x509.CertPool) (string, time.Duration) {
+	eng, err := engine.Default()
+	if err != nil {
+		return "SERVER_UNAVAILABLE", 0
+	}
+	if !eng.Caps().SupportsProtocol(spec.Protocol) {
+		return "PROTOCOL_UNSUPPORTED", 0
+	}
+
+	server := spec.Server
 	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", server)
 	if err == nil {
-		if options, ok := outbound["tls"].(map[string]any); ok && options["server_name"] == nil {
-			// Keep TLS identity independent of the policy-checked dial address.
-			options["server_name"] = server
+		if spec.TLS != nil && spec.TLS.ServerName == "" {
+			// Keep TLS identity independent of the policy-checked dial IP.
+			tlsCopy := *spec.TLS
+			tlsCopy.ServerName = server
+			spec.TLS = &tlsCopy
+		}
+		if spec.Hysteria2 != nil && spec.Hysteria2.ServerName == "" {
+			hyCopy := *spec.Hysteria2
+			hyCopy.ServerName = server
+			spec.Hysteria2 = &hyCopy
 		}
 		validAttempts := 0
 		for _, address := range addresses {
 			if ctx.Err() != nil || validAttempts == 3 {
 				break
 			}
-			if !fetch.PublicIP(address.Unmap().String()) {
+			ipStr := address.Unmap().String()
+			if !fetch.PublicIP(ipStr) {
 				continue
 			}
 			validAttempts++
-			outbound["server"] = address.Unmap().String()
-			attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
-			ok := runClassicProbe(attempt, outbound, s.platform, roots)
+			attemptSpec := spec
+			attemptSpec.Server = ipStr
+			attemptCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			started := time.Now()
+			ok := runClassicProbeWithEngine(attemptCtx, eng, attemptSpec, platform, roots)
+			elapsed := time.Since(started)
 			cancel()
-			if ok && s.ctx.Err() == nil {
-				return "OK"
+			if ok && rootCtx.Err() == nil {
+				return "OK", elapsed
 			}
 		}
 	}
-	if s.ctx.Err() != nil {
-		return "PROBE_CANCELLED"
+	if rootCtx.Err() != nil {
+		return "PROBE_CANCELLED", 0
 	}
-	return "SERVER_UNAVAILABLE"
+	return "SERVER_UNAVAILABLE", 0
 }
 
-func runClassicProbe(ctx context.Context, outbound map[string]any, platform FetchPlatform, roots *x509.CertPool) bool {
-	registry := include.OutboundRegistry()
-	ctx = service.ContextWith[option.OutboundOptionsRegistry](ctx, registry)
-	ctx = service.ContextWith[adapter.NetworkManager](ctx, &classicProbeNetwork{
-		finder: control.NewDefaultInterfaceFinder(),
-		socketControl: func(_, _ string, socket syscall.RawConn) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return control.Raw(socket, func(fd uintptr) error { return platform.ProtectNode(int32(fd)) })
-		},
-	})
-	config, err := json.Marshal(outbound)
-	if err != nil {
-		return false
-	}
-	var options option.Outbound
-	err = singjson.UnmarshalContext(ctx, config, &options)
-	clear(config)
-	if err != nil {
-		return false
-	}
-	proxy, err := registry.CreateOutbound(ctx, nil, boxlog.NewNOPFactory().Logger(), options.Tag, options.Type, options.Options)
-	if err != nil {
-		return false
-	}
-	if closer, ok := proxy.(io.Closer); ok {
-		defer closer.Close()
-	}
+func runClassicProbeWithEngine(ctx context.Context, eng engine.Engine, spec engine.OutboundSpec, platform FetchPlatform, roots *x509.CertPool) bool {
 	const host = "backup-api.netode.xyz"
+	hooks := fetchPlatformHooks{platform: platform}
 	transport := &http.Transport{
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 16 * 1024,
@@ -141,13 +295,16 @@ func runClassicProbe(ctx context.Context, outbound map[string]any, platform Fetc
 			if network != "tcp" || address != host+":443" {
 				return nil, fetch.ErrPolicy
 			}
-			return proxy.DialContext(ctx, network, M.ParseSocksaddr(address))
+			return eng.DialOutbound(ctx, spec, address, hooks)
 		},
 	}
 	defer transport.CloseIdleConnections()
-	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	client := http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+fetch.ProbePath, nil)
 	if err != nil {
 		return false
@@ -164,32 +321,3 @@ func runClassicProbe(ctx context.Context, outbound map[string]any, platform Fetc
 	body, err := io.ReadAll(io.LimitReader(response.Body, fetch.ProbeSize+1))
 	return err == nil && fetch.ValidProbeBody(body)
 }
-
-// Only a protected outbound is needed. This manager never installs routes,
-// starts monitors, or allocates an interface.
-type classicProbeNetwork struct {
-	finder        control.InterfaceFinder
-	socketControl control.Func
-}
-
-func (*classicProbeNetwork) Start(adapter.StartStage) error                     { return nil }
-func (*classicProbeNetwork) Close() error                                       { return nil }
-func (*classicProbeNetwork) Initialize([]adapter.RuleSet)                       {}
-func (n *classicProbeNetwork) InterfaceFinder() control.InterfaceFinder         { return n.finder }
-func (*classicProbeNetwork) UpdateInterfaces() error                            { return nil }
-func (*classicProbeNetwork) DefaultNetworkInterface() *adapter.NetworkInterface { return nil }
-func (*classicProbeNetwork) NetworkInterfaces() []adapter.NetworkInterface      { return nil }
-func (*classicProbeNetwork) AutoDetectInterface() bool                          { return true }
-func (n *classicProbeNetwork) AutoDetectInterfaceFunc() control.Func            { return n.socketControl }
-func (n *classicProbeNetwork) ProtectFunc() control.Func                        { return n.socketControl }
-func (*classicProbeNetwork) DefaultOptions() adapter.NetworkOptions             { return adapter.NetworkOptions{} }
-func (*classicProbeNetwork) RegisterAutoRedirectOutputMark(uint32) error        { return os.ErrInvalid }
-func (*classicProbeNetwork) AutoRedirectOutputMark() uint32                     { return 0 }
-func (*classicProbeNetwork) AutoRedirectOutputMarkFunc() control.Func           { return nil }
-func (*classicProbeNetwork) NetworkMonitor() tun.NetworkUpdateMonitor           { return nil }
-func (*classicProbeNetwork) InterfaceMonitor() tun.DefaultInterfaceMonitor      { return nil }
-func (*classicProbeNetwork) PackageManager() tun.PackageManager                 { return nil }
-func (*classicProbeNetwork) NeedWIFIState() bool                                { return false }
-func (*classicProbeNetwork) WIFIState() adapter.WIFIState                       { return adapter.WIFIState{} }
-func (*classicProbeNetwork) UpdateWIFIState()                                   {}
-func (*classicProbeNetwork) ResetNetwork()                                      {}

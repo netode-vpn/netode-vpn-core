@@ -1,5 +1,3 @@
-//go:build engine_singbox
-
 package netapi
 
 import (
@@ -7,24 +5,19 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	stls "github.com/sagernet/sing-box/common/tls"
-	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-vmess/vless"
-	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 	"net"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
 	"netode.local/netcore/common/cache"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
 	"netode.local/netcore/common/update"
-	"os"
-	"strconv"
-	"strings"
-	"sync"
-	"syscall"
-	"time"
 )
 
 // Android protects/binds external sockets. Legacy reads use VPN nodes; the
@@ -249,59 +242,4 @@ func (s *FetchSession) validate(body []byte, node profile.Endpoint) error {
 		return fetch.ErrPolicy
 	}
 	return nil
-}
-func dialNode(ctx context.Context, node profile.Endpoint, address string, platform FetchPlatform) (net.Conn, error) {
-	if _, err := node.Compose(); err != nil {
-		return nil, err
-	}
-	destinationIP, port, err := net.SplitHostPort(address)
-	if err != nil || port != "443" || !fetch.PublicIP(destinationIP) {
-		return nil, fetch.ErrPolicy
-	}
-	dialer := net.Dialer{ControlContext: func(ctx context.Context, network, address string, raw syscall.RawConn) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var protectErr error
-		if err := raw.Control(func(fd uintptr) { protectErr = platform.ProtectNode(int32(fd)) }); err != nil {
-			return err
-		}
-		return protectErr
-	}}
-	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(node.Server, strconv.Itoa(int(node.Port))))
-	if err != nil {
-		return nil, err
-	}
-	owned := false
-	defer func() {
-		if !owned {
-			_ = raw.Close()
-		}
-	}()
-	context.AfterFunc(ctx, func() { _ = raw.Close() })
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = raw.SetDeadline(deadline)
-	}
-	config, err := stls.NewClient(ctx, logger.NOP(), node.Server, option.OutboundTLSOptions{
-		Enabled: true, ServerName: node.TLS.ServerName,
-		UTLS:    &option.OutboundUTLSOptions{Enabled: true, Fingerprint: "chrome"},
-		Reality: &option.OutboundRealityOptions{Enabled: true, PublicKey: node.TLS.PublicKey, ShortID: node.TLS.ShortID},
-	})
-	if err != nil {
-		return nil, err
-	}
-	secure, err := stls.ClientHandshake(ctx, raw, config)
-	if err != nil {
-		return nil, err
-	}
-	client, err := vless.NewClient(node.VLESS.UUID, node.VLESS.Flow, logger.NOP())
-	if err != nil {
-		return nil, err
-	}
-	conn, err := client.DialEarlyConn(secure, M.ParseSocksaddr(address))
-	if err != nil {
-		return nil, err
-	}
-	owned = true
-	return conn, nil
 }

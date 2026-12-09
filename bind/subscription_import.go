@@ -1,5 +1,3 @@
-//go:build engine_singbox
-
 package netapi
 
 import (
@@ -11,6 +9,7 @@ import (
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/subscription"
 	"netode.local/netcore/common/trust"
+	"netode.local/netcore/engine"
 )
 
 func IsNetodeSubscription(state, pinnedRoot, clock []byte, source string) (bool, error) {
@@ -42,19 +41,58 @@ func ClassicSubscriptionSummary(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	eng, _ := engine.Default()
+	var caps engine.EngineCaps
+	if eng != nil {
+		caps = eng.Caps()
+	}
+
 	names := make([]string, 0, len(parsed.Endpoints))
 	outbounds := make([]map[string]any, 0, len(parsed.Endpoints))
-	for _, endpoint := range parsed.Endpoints {
+	servers := make([]map[string]any, 0, len(parsed.Endpoints))
+	for i, endpoint := range parsed.Endpoints {
 		names = append(names, endpoint.Name)
 		endpoint.Outbound["tag"] = endpoint.Name
 		outbounds = append(outbounds, endpoint.Outbound)
+
+		supported := true
+		unsupportedReason := ""
+		if eng != nil && !caps.SupportsProtocol(endpoint.Spec.Protocol) {
+			supported = false
+			unsupportedReason = "protocol_unsupported_by_" + caps.Name
+		}
+		servers = append(servers, map[string]any{
+			"index":              i,
+			"name":               endpoint.Name,
+			"country":            endpoint.Country,
+			"flag_cc":            endpoint.FlagCC,
+			"protocol":           endpoint.Protocol,
+			"transport":          endpoint.Transport,
+			"tls_mode":           endpoint.TLSMode,
+			"quality":            "none",
+			"last_rtt_ms":        nil,
+			"last_checked_at":    nil,
+			"last_connected_at":  nil,
+			"unstable":           false,
+			"favorite":           false,
+			"supported":          supported,
+			"unsupported_reason": unsupportedReason,
+		})
 	}
 	body, err := json.Marshal(map[string]any{"outbounds": outbounds})
 	if err != nil {
 		return nil, err
 	}
 	defer clear(body)
-	return json.Marshal(map[string]any{"names": names, "skipped": parsed.Skipped, "body": body})
+	return json.Marshal(map[string]any{
+		"names":           names,
+		"skipped":         parsed.Skipped,
+		"skipped_reasons": parsed.SkippedReasons,
+		"truncated":       parsed.Truncated,
+		"source_kind":     parsed.SourceKind,
+		"servers":         servers,
+		"body":            body,
+	})
 }
 
 func ComposeClassicSubscription(raw []byte, index int) (string, error) {

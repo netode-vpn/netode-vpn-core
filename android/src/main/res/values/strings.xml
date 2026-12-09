@@ -14,7 +14,17 @@
     <string name="vpn_notification_starting">Starting VPN…</string>
     <string name="vpn_notification_running">VPN tunnel started. Internet access is checked separately.</string>
     <string name="vpn_notification_stopping">Stopping VPN…</string>
+    <string name="vpn_notification_paused">VPN is paused</string>
+    <string name="vpn_notification_paused_minutes">VPN is paused · %1$d min left</string>
+    <string name="vpn_notification_action_pause">Pause 5 min</string>
+    <string name="vpn_notification_action_resume">Resume now</string>
     <string name="vpn_notification_retrying">VPN is disconnected. Retrying…</string>
     <string name="vpn_notification_failed">Could not start VPN</string>
     <string name="vpn_notification_checking">Checking VPN state…</string>
+    <string name="vpn_quick_tile_paused">Paused · %1$d min</string>
+    <string name="vpn_quick_tile_connected">Connected</string>
+    <string name="captive_portal_channel">Wi-Fi sign-in</string>
+    <string name="captive_portal_title">Wi-Fi network requires sign-in</string>
+    <string name="captive_portal_body">Pause VPN briefly to complete Wi-Fi login. VPN will resume automatically.</string>
+    <string name="captive_portal_action_pause">Pause VPN and sign in</string>
 </resources>
