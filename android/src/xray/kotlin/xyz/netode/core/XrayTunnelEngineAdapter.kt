@@ -26,7 +26,7 @@ internal object TunnelEngineFactory {
         val caps = NativeEngineInfo.engineCapabilitiesJson()
         val hasVless = (0 until caps.length()).any { caps.optString(it) == "vless-reality-tcp" }
         check(hasVless)
-        val validNeutral = """{"profile_kind":"classic","profile_id":"self-test","outbound":{"tag":"proxy","protocol":"vless-reality-tcp","server":"192.0.2.1","port":443,"vless":{"uuid":"00112233-4455-6677-8899-aabbccddeeff","flow":"xtls-rprx-vision"},"tls":{"enabled":true,"mode":"reality","server_name":"example.com","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"abcd"}},"dns":{"fakeip_enabled":true,"fakeip_cidr":"198.18.0.0/15"},"routing":{"reject_ipv6":true},"mtu":1280,"allow_lan":false,"strict_mode":true,"tun_address":"100.88.14.1/30"}"""
+        val validNeutral = """{"profile_kind":"classic","profile_id":"self-test","outbound":{"tag":"proxy","protocol":"vless-reality-tcp","server":"192.0.2.1","port":443,"vless":{"uuid":"00112233-4455-6677-8899-aabbccddeeff","flow":"xtls-rprx-vision"},"tls":{"enabled":true,"server_name":"example.com","fingerprint":"chrome","reality":{"public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"abcd"}}},"dns":{"fakeip_enabled":true,"fakeip_ipv4_range":"198.18.0.0/15","direct_resolver":"local","tunnel_resolver":"https://dns.google/dns-query"},"routing":{"reject_ipv6":true},"mtu":1280,"allow_lan":false,"strict_mode":true,"tun_address":"100.88.14.1/30"}"""
         Netapi.checkNeutralConfig(validNeutral.toByteArray(Charsets.UTF_8))
         var rejected = false
         try { Netapi.checkNeutralConfig("{\"mtu\":0}".toByteArray(Charsets.UTF_8)) }
