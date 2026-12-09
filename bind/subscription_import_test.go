@@ -19,9 +19,9 @@ func TestClassicTunnelConfigPassesSingBoxValidation(t *testing.T) {
 		"trojan://password@node.example.org:443",
 		"ss://aes-256-gcm:password@node.example.org:443",
 		"hysteria2://password@node.example.org:443",
-		"tuic://" + uuid + ":password@node.example.org:443",
 	}
-	input := []byte(strings.Join(endpoints, "\n"))
+	// tuic:// is intentionally skipped per D26/D27 and must not break valid entries.
+	input := []byte(strings.Join(append(append([]string{}, endpoints...), "tuic://"+uuid+":password@node.example.org:443"), "\n"))
 	for i := range endpoints {
 		config, err := ComposeClassicSubscription(input, i)
 		if err != nil {
@@ -30,5 +30,8 @@ func TestClassicTunnelConfigPassesSingBoxValidation(t *testing.T) {
 		if err := libbox.CheckConfig(config); err != nil {
 			t.Fatalf("endpoint %d rejected by sing-box: %v", i, err)
 		}
+	}
+	if _, err := ComposeClassicSubscription(input, len(endpoints)); err == nil {
+		t.Fatal("expected skipped tuic:// index to be out of range")
 	}
 }

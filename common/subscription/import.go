@@ -387,6 +387,11 @@ func composeFallbackSingBox(ep ImportedEndpoint, cfg engine.NeutralConfig) (stri
 		} else {
 			inner["method"] = st.InnerMethod
 			inner["password"] = st.InnerPassword
+			inner["multiplex"] = map[string]any{
+				"enabled":         true,
+				"protocol":        "h2mux",
+				"max_connections": 1,
+			}
 		}
 		outer := map[string]any{
 			"type":        "shadowtls",
@@ -398,7 +403,7 @@ func composeFallbackSingBox(ep ImportedEndpoint, cfg engine.NeutralConfig) (stri
 			"tls": map[string]any{
 				"enabled":     true,
 				"server_name": st.ServerName,
-				"utls":        map[string]any{"enabled": true, "fingerprint": "chrome"},
+				"utls":        map[string]any{"enabled": true, "fingerprint": "firefox"},
 			},
 		}
 		outbounds = append(outbounds, inner, outer)

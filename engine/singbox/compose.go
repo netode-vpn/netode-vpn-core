@@ -276,6 +276,10 @@ func buildOutbounds(spec engine.OutboundSpec) (outbounds []any, endpoints []any,
 			return nil, nil, fmt.Errorf("%w: invalid shadowtls spec", engine.ErrInvalidConfig)
 		}
 		st := spec.ShadowTLS
+		fp := "firefox"
+		if spec.TLS != nil && strings.TrimSpace(spec.TLS.Fingerprint) != "" {
+			fp = strings.TrimSpace(spec.TLS.Fingerprint)
+		}
 		outer := map[string]any{
 			"type":        "shadowtls",
 			"tag":         tagShadowTLSOut,
@@ -286,7 +290,7 @@ func buildOutbounds(spec engine.OutboundSpec) (outbounds []any, endpoints []any,
 			"tls": map[string]any{
 				"enabled":     true,
 				"server_name": st.ServerName,
-				"utls":        map[string]any{"enabled": true, "fingerprint": "chrome"},
+				"utls":        map[string]any{"enabled": true, "fingerprint": fp},
 			},
 		}
 		var inner map[string]any
@@ -305,6 +309,11 @@ func buildOutbounds(spec engine.OutboundSpec) (outbounds []any, endpoints []any,
 				"detour":   tagShadowTLSOut,
 				"method":   st.InnerMethod,
 				"password": st.InnerPassword,
+				"multiplex": map[string]any{
+					"enabled":         true,
+					"protocol":        "h2mux",
+					"max_connections": 1,
+				},
 			}
 		default:
 			return nil, nil, fmt.Errorf("%w: unsupported shadowtls inner protocol %q", engine.ErrInvalidConfig, st.InnerProtocol)

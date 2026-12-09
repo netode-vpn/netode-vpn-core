@@ -237,3 +237,62 @@ func TestSingBoxLifecycleAndDialErrors(t *testing.T) {
 		t.Fatal("expected cancelled DialOutbound to fail")
 	}
 }
+
+func TestSingBoxShadowTLSSS2022MultiplexAndFingerprint(t *testing.T) {
+	eng := New()
+	ipsk := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, 16))
+	upsk := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x22}, 16))
+	spec := engine.OutboundSpec{
+		Tag: "proxy", Protocol: engine.ProtocolShadowTLSv3, Server: "203.0.113.55", Port: 443,
+		ShadowTLS: &engine.ShadowTLSSpec{
+			Version: 3, Password: "outer-password", ServerName: "www.bing.com",
+			InnerProtocol: "shadowsocks",
+			InnerMethod:   "2022-blake3-aes-128-gcm",
+			InnerPassword: ipsk + ":" + upsk,
+		},
+	}
+	raw, err := eng.ComposeConfig(baseNeutralCfg(spec))
+	if err != nil {
+		t.Fatalf("ComposeConfig failed: %v", err)
+	}
+	if err := libbox.CheckConfig(string(raw)); err != nil {
+		t.Fatalf("libbox.CheckConfig rejected ShadowTLS+SS2022+h2mux: %v", err)
+	}
+	var doc struct {
+		Outbounds []map[string]any `json:"outbounds"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var foundSS, foundST bool
+	for _, ob := range doc.Outbounds {
+		switch ob["type"] {
+		case "shadowsocks":
+			foundSS = true
+			mux, _ := ob["multiplex"].(map[string]any)
+			if mux == nil || mux["enabled"] != true || mux["protocol"] != "h2mux" || mux["max_connections"] != float64(1) {
+				t.Fatalf("expected h2mux multiplex on inner shadowsocks, got %+v", mux)
+			}
+		case "shadowtls":
+			foundST = true
+			tlsObj, _ := ob["tls"].(map[string]any)
+			utlsObj, _ := tlsObj["utls"].(map[string]any)
+			if utlsObj == nil || utlsObj["enabled"] != true || utlsObj["fingerprint"] != "firefox" {
+				t.Fatalf("expected default firefox uTLS fingerprint on shadowtls, got %+v", utlsObj)
+			}
+		}
+	}
+	if !foundSS || !foundST {
+		t.Fatalf("expected both shadowsocks and shadowtls outbounds, got ss=%v st=%v", foundSS, foundST)
+	}
+
+	// Custom TLS fingerprint override
+	spec.TLS = &engine.TLSSpec{Enabled: true, Fingerprint: "safari"}
+	rawCustom, err := eng.ComposeConfig(baseNeutralCfg(spec))
+	if err != nil {
+		t.Fatalf("ComposeConfig custom fp failed: %v", err)
+	}
+	if !strings.Contains(string(rawCustom), `"fingerprint":"safari"`) {
+		t.Fatalf("expected custom safari fingerprint, got %s", string(rawCustom))
+	}
+}
