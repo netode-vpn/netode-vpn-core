@@ -29,6 +29,7 @@ func main() {
 	previousBackendPublic := flag.String("previous-backend-public", "", "retain previous backend authority during an explicit DEBUG transition")
 	revokeBackendKID := flag.String("revoke-backend-kid", "", "revoke a retired backend profile signer after installing its replacement")
 	bootstrapSeq := flag.Uint64("bootstrap-sequence", 10, "laboratory bootstrap sequence")
+	bootstrapPublic := flag.String("bootstrap-public", "", "public online metadata bootstrap role, DEBUG roots only")
 	flag.Parse()
 	if *rootOnly {
 		raw, _ := json.Marshal(labfixture.Root())
@@ -56,6 +57,17 @@ func main() {
 	}
 	now := time.Now().UTC()
 	extras := []trust.Role{}
+	if *bootstrapPublic != "" {
+		raw, e := os.ReadFile(*bootstrapPublic)
+		var role trust.Role
+		if e != nil || len(raw) > 8192 || envelope.DecodeStrict(raw, &role) != nil || role.Kind != envelope.Bootstrap ||
+			!regexp.MustCompile(`^metadata-bootstrap-v[1-9][0-9]{0,8}$`).MatchString(role.KeyID) || role.Epoch < 2 || role.Epoch > envelope.MaxSequence || role.MaxSequence != 1000000 ||
+			role.NotBefore > now.Unix() || role.NotAfter <= now.Unix() || *apiPolicy == "" {
+			panic("bootstrap public policy invalid")
+		}
+		role.NotBefore = max(role.NotBefore, now.Unix()-60)
+		extras = append(extras, role)
+	}
 	if *stagingPublic != "" {
 		if *apiPolicy == "" {
 			panic("staging requires root-authorized API policy")

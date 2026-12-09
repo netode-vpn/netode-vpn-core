@@ -1,0 +1,11 @@
+--- a/stack_gvisor_lazy.go
++++ b/stack_gvisor_lazy.go
+@@ -197,7 +197,7 @@
+ 	} else if c.handshakeErr != nil {
+ 		return nil
+ 	}
+-	return c.tcpConn.CloseRead()
++	return c.tcpConn.CloseWrite()
+ }
+ 
+ func (c *gLazyConn) ReaderReplaceable() bool {

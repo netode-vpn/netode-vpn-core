@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"netode.local/netcore/common/envelope"
+	"netode.local/netcore/common/update"
 	"sort"
 	"strings"
 )
@@ -21,8 +22,9 @@ type Edge struct {
 	Pins       []string `json:"pins"`
 }
 type Manifest struct {
-	V     int    `json:"v"`
-	Edges []Edge `json:"edges"`
+	V                 int      `json:"v"`
+	Edges             []Edge   `json:"edges"`
+	SubscriptionHosts []string `json:"subscription_hosts,omitempty"`
 }
 
 // Root metadata authorizes identities; online bootstrap only changes delivery IPs.
@@ -56,7 +58,19 @@ func IdentityDigest(m Manifest) (string, error) {
 		identities = append(identities, identity{name, byName[name]})
 	}
 	raw, _ := json.Marshal(identities)
-	sum := sha256.Sum256(append([]byte("netode-api-identities-v1\x00"), raw...))
+	prefix := "netode-api-identities-v1\x00"
+	if m.SubscriptionHosts != nil {
+		hosts, err := subscriptionHosts(m.SubscriptionHosts)
+		if err != nil {
+			return "", err
+		}
+		raw, _ = json.Marshal(struct {
+			Edges []identity `json:"edges"`
+			Hosts []string   `json:"subscription_hosts"`
+		}{identities, hosts})
+		prefix = "netode-api-identities-v2\x00"
+	}
+	sum := sha256.Sum256(append([]byte(prefix), raw...))
 	return base64.RawURLEncoding.EncodeToString(sum[:]), nil
 }
 
@@ -64,7 +78,17 @@ func IdentityDigest(m Manifest) (string, error) {
 func DecodeManifest(object envelope.Object) (Manifest, error) {
 	raw := object.Data()
 	var m Manifest
-	if envelope.DecodeStrict(raw, &m) != nil || envelope.ExactMembers(raw, "v", "edges") != nil || m.V != 1 || len(m.Edges) < 1 || len(m.Edges) > 8 {
+	if envelope.DecodeStrict(raw, &m) != nil || m.V != 1 || len(m.Edges) < 1 || len(m.Edges) > 8 {
+		return m, ErrPolicy
+	}
+	members := []string{"v", "edges"}
+	if m.SubscriptionHosts != nil {
+		members = append(members, "subscription_hosts")
+		if _, err := subscriptionHosts(m.SubscriptionHosts); err != nil {
+			return m, err
+		}
+	}
+	if envelope.ExactMembers(raw, members...) != nil {
 		return m, ErrPolicy
 	}
 	var fields struct {
@@ -103,28 +127,48 @@ func PublicIP(s string) bool {
 	}
 	return true
 }
-func (e Edge) Validate() error {
-	name := e.ServerName
-	if !identifier(e.ID) || name != strings.ToLower(name) || len(name) > 253 || !strings.Contains(name, ".") || len(e.Addresses) < 1 || len(e.Addresses) > 4 || len(e.Pins) < 1 || len(e.Pins) > 4 {
-		return ErrPolicy
+func subscriptionHosts(hosts []string) ([]string, error) {
+	if len(hosts) < 1 || len(hosts) > 16 {
+		return nil, ErrPolicy
+	}
+	sorted := append([]string(nil), hosts...)
+	sort.Strings(sorted)
+	for i, host := range sorted {
+		if !publicDNSName(host) || i > 0 && host == sorted[i-1] {
+			return nil, ErrPolicy
+		}
+	}
+	return sorted, nil
+}
+
+func publicDNSName(name string) bool {
+	if name != strings.ToLower(name) || len(name) > 253 || !strings.Contains(name, ".") {
+		return false
 	}
 	if _, err := netip.ParseAddr(name); err == nil {
-		return ErrPolicy
+		return false
 	}
 	for _, suffix := range []string{".localhost", ".local", ".internal", ".lan", ".home", ".onion"} {
 		if strings.HasSuffix(name, suffix) {
-			return ErrPolicy
+			return false
 		}
 	}
 	for _, label := range strings.Split(name, ".") {
 		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return ErrPolicy
+			return false
 		}
 		for _, c := range label {
 			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-				return ErrPolicy
+				return false
 			}
 		}
+	}
+	return true
+}
+
+func (e Edge) Validate() error {
+	if !identifier(e.ID) || !publicDNSName(e.ServerName) || len(e.Addresses) < 1 || len(e.Addresses) > 4 || len(e.Pins) < 1 || len(e.Pins) > 4 {
+		return ErrPolicy
 	}
 	seen := map[string]bool{}
 	for _, ip := range e.Addresses {
@@ -145,13 +189,61 @@ func (e Edge) Validate() error {
 }
 
 type Params struct {
-	Operation string `json:"operation"`
-	Bearer    string `json:"bearer"`
+	Operation    string          `json:"operation"`
+	Bearer       string          `json:"bearer"`
+	Idempotency  string          `json:"idempotency_key,omitempty"`
+	Report       json.RawMessage `json:"report,omitempty"`
+	Ticket       json.RawMessage `json:"ticket,omitempty"`
+	UpdateTarget json.RawMessage `json:"target,omitempty"`
+	UpdateSHA256 string          `json:"sha256,omitempty"`
+}
+
+func (p Params) UsesPublicTransport() bool {
+	return p.Operation == "api_health" || p.Operation == "registration_caps" || p.Operation == "app_update_manifest" || p.Operation == "app_update_apk" || p.Operation == "app_update_policy" ||
+		p.publicWritePath() != ""
+}
+
+func (p Params) publicWritePath() string {
+	switch p.Operation {
+	case "diagnostic_report":
+		return DiagnosticReportPath
+	case "anonymous_support":
+		return AnonymousSupportPath
+	default:
+		return ""
+	}
 }
 
 func ParseParams(raw []byte) (Params, error) {
 	var p Params
-	if envelope.ExactMembers(raw, "operation", "bearer") != nil || envelope.DecodeStrict(raw, &p) != nil || len(p.Bearer) > 4096 {
+	if envelope.DecodeStrict(raw, &p) != nil || len(p.Bearer) > 4096 {
+		return p, ErrPolicy
+	}
+	if p.Operation == "diagnostic_report" {
+		if envelope.ExactMembers(raw, "operation", "bearer", "idempotency_key", "report") != nil ||
+			p.Bearer != "" || !diagnosticKey.MatchString(p.Idempotency) || !validDiagnosticReport(p.Report) {
+			return p, ErrPolicy
+		}
+		return p, nil
+	}
+	if p.Operation == "anonymous_support" {
+		if envelope.ExactMembers(raw, "operation", "bearer", "idempotency_key", "ticket") != nil ||
+			p.Bearer != "" || !validAnonymousSupport(p.Ticket, p.Idempotency) {
+			return p, ErrPolicy
+		}
+		return p, nil
+	}
+	if p.Operation == "app_update_apk" {
+		if envelope.ExactMembers(raw, "operation", "bearer", "target", "sha256") != nil ||
+			p.Bearer != "" || len(p.UpdateSHA256) != 64 {
+			return p, ErrPolicy
+		}
+		if _, err := update.DecodeTarget(p.UpdateTarget); err != nil {
+			return p, ErrPolicy
+		}
+		return p, nil
+	}
+	if envelope.ExactMembers(raw, "operation", "bearer") != nil {
 		return p, ErrPolicy
 	}
 	switch p.Operation {
@@ -159,7 +251,7 @@ func ParseParams(raw []byte) (Params, error) {
 		if p.Bearer == "" {
 			return p, ErrPolicy
 		}
-	case "health", "lab_trace":
+	case "health", "api_health", "registration_caps", "app_update_manifest", "app_update_policy", "lab_trace":
 		if p.Bearer != "" {
 			return p, ErrPolicy
 		}

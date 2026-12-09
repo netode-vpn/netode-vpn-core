@@ -17,6 +17,7 @@ internal object CoreRuntime {
     private val lock = Mutex()
     private var store: CoreSecureStore? = null
     private var application: Context? = null
+    @Volatile private var releaseRoot: ByteArray? = null
     private val debugRoot = """{"v":1,"type":"root","version":1,"expires_at":2051222400,"threshold":2,"keys":[{"id":"lab-root-a","public_key":"XiEsCYDks5_AlyETSqAhCTdO39JgwNPQPLUByNZUV6k"},{"id":"lab-root-b","public_key":"F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4"},{"id":"lab-root-c","public_key":"6yzxO_euOl9hQWih-wknLTl3HsS4UjcngV5GbK-O4WM"}]}"""
     private val debugScope = """{"account_scope":"lab-account","device_key_thumbprint":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","profile_variant":"singbox-v1"}"""
 
@@ -25,13 +26,87 @@ internal object CoreRuntime {
             check(Process.myUid() == context.applicationInfo.uid)
             application = context.applicationContext
             store = CoreSecureStore(context.applicationContext, context.noBackupFilesDir.resolve("core/state.bin"))
+            if (BuildConfig.DEBUG) {
+                val raw = store!!.update { prior ->
+                    if (prior.isNotEmpty()) prior else {
+                        // Immutable DEBUG asset, never a path/seed supplied over IPC or network.
+                        val seed=context.assets.open("netode/metadata-seed.json").use {it.readBytes()}
+                        try { Netapi.seedMetadata(seed,debugRoot.toByteArray(),clock()) } finally {seed.fill(0)}
+                    }
+                }
+                try { reconcileExpiry(raw) } finally { raw.fill(0) }
+            } else if (BuildConfig.RELEASE_ROOT_SHA256.isNotEmpty()) {
+                try {
+                    loadReleaseTrust(context)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    android.util.Log.w("NetodeCore", "RELEASE_TRUST_UNAVAILABLE")
+                }
+            }
         }
     } }
-    fun configured() = BuildConfig.DEBUG
+    private suspend fun loadReleaseTrust(context: Context) {
+        val root = ReleaseTrust.readAsset(context.assets.open("netode/root.json"), 8192)
+        ReleaseTrust.checkRoot(root, BuildConfig.RELEASE_ROOT_SHA256)
+        val saved = store!!.update { previous ->
+            ReleaseTrust.startupState(previous) {
+                val seed = ReleaseTrust.readAsset(context.assets.open("netode/metadata-seed.json"), 256 * 1024)
+                try { Netapi.seedMetadata(seed, root, clock()) } finally { seed.fill(0) }
+            }
+        }
+        saved.fill(0)
+        releaseRoot = root
+    }
+
+    fun productionTrustConfigured() = releaseRoot != null
+    fun configured() = BuildConfig.DEBUG || BuildConfig.RELEASE_MOBILE_ENABLED && productionTrustConfigured()
+    fun metadataConfigured() = configured() || productionTrustConfigured()
+    private fun pinnedRoot(): ByteArray =
+        if (BuildConfig.DEBUG) debugRoot.toByteArray() else checkNotNull(releaseRoot) { "TRUST_UNCONFIGURED" }
+
+    fun isNetodeSubscription(source: String): Boolean = runBlocking { lock.withLock {
+        if (!configured()) return@withLock false
+        val raw = store!!.read()
+        try { Netapi.isNetodeSubscription(raw, pinnedRoot(), clock(), source) }
+        finally { raw.fill(0) }
+    } }
+    internal fun debugPinnedRoot(): ByteArray {check(BuildConfig.DEBUG);return debugRoot.toByteArray()}
+    fun newMetadata(platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.MetadataSession = runBlocking { lock.withLock {
+        check(metadataConfigured()) { "TRUST_UNCONFIGURED" }
+        val raw = store!!.read()
+        try {
+            when {
+                BuildConfig.DEBUG -> Netapi.newMetadataSession(raw, pinnedRoot(), scope(raw), clock(), platform)
+                BuildConfig.RECOVERY_RELEASE -> Netapi.newRecoveryReleaseMetadataSession(raw, pinnedRoot(), scope(raw), clock(), platform)
+                else -> Netapi.newReleaseMetadataSession(raw, pinnedRoot(), scope(raw), clock(), platform)
+            }
+        }
+        finally { raw.fill(0) }
+    } }
+    fun metadataStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "metadata-status")
+        .put("op", "metadata_status").put("params", JSONObject()).toString().toByteArray())
+        .getJSONObject("response").getJSONObject("data")
+    @Suppress("DEPRECATION")
+    fun criticalUpdateStatus(): JSONObject = runBlocking { lock.withLock {
+        if (!configured()) return@withLock JSONObject().put("configured", false)
+        val context = application ?: error("RUNTIME_UNAVAILABLE")
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+        val target = JSONObject().put("package_id", context.packageName)
+            .put("version_code", DirectAppUpdate.versionCode(installed))
+        val request = JSONObject().put("v", 2).put("id", "update-policy-status")
+            .put("op", "app_update_policy_status").put("params", target).toString().toByteArray()
+        val raw = store!!.read()
+        try { transition(raw, request).getJSONObject("response").getJSONObject("data") }
+        finally { raw.fill(0) }
+    } }
+
+    fun checkoutCreationBlocked(): Boolean =
+        criticalUpdateStatus().optJSONObject("restriction")?.optString("feature") == "checkout_create"
     fun newFetch(request: ByteArray, platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.FetchSession = runBlocking { lock.withLock {
         check(configured()) { "TRUST_UNCONFIGURED" }
         val raw = store!!.read()
-        try { Netapi.newFetchSession(raw, request, debugRoot.toByteArray(), scope(raw), clock(), platform) }
+        try { Netapi.newFetchSession(raw, request, pinnedRoot(), scope(raw), clock(), platform) }
         finally { raw.fill(0) }
     } }
     private fun clock(): ByteArray {
@@ -41,72 +116,174 @@ internal object CoreRuntime {
         return JSONObject().put("wall", System.currentTimeMillis() / 1000)
             .put("elapsed", SystemClock.elapsedRealtime()).put("boot", boot).toString().toByteArray()
     }
-    private fun scope(raw: ByteArray): ByteArray = Netapi.storedProfileScope(raw,debugRoot.toByteArray())
-        ?.takeIf { it.isNotEmpty() } ?: debugScope.toByteArray()
+    private fun scope(raw: ByteArray): ByteArray = Netapi.storedProfileScope(raw,pinnedRoot())
+        ?.takeIf { it.isNotEmpty() } ?: if (BuildConfig.DEBUG) debugScope.toByteArray()
+        else """{"account_scope":"","device_key_thumbprint":"","profile_variant":""}""".toByteArray()
     fun currentTime(): Long = runBlocking { lock.withLock {
         val raw=store!!.read()
-        try { Netapi.coreTime(raw,debugRoot.toByteArray(),clock()) } finally { raw.fill(0) }
+        try { Netapi.coreTime(raw,pinnedRoot(),clock()) } finally { raw.fill(0) }
     } }
     fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform, realm: String="lab"): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
-        check(configured()) { "TRUST_UNCONFIGURED" };val raw=store!!.read()
+        check(configured() && (BuildConfig.DEBUG || realm == "production")) { "TRUST_UNCONFIGURED" }
+        val raw=store!!.read()
         try { when(realm) {
-            "staging"->Netapi.newStagingMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
-            "production"->Netapi.newProductionMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
-            "lab"->Netapi.newMobileSession(raw,request,debugRoot.toByteArray(),scope(raw),expected,clock(),thumb,platform)
+            "staging"->Netapi.newStagingMobileSession(raw,request,pinnedRoot(),scope(raw),expected,clock(),thumb,platform)
+            "production"->Netapi.newProductionMobileSession(raw,request,pinnedRoot(),scope(raw),expected,clock(),thumb,platform)
+            "lab"->Netapi.newMobileSession(raw,request,pinnedRoot(),scope(raw),expected,clock(),thumb,platform)
             else->error("SESSION_STATE_INVALID")
         } } finally { raw.fill(0) }
     } }
-    fun installSessionProfile(body: ByteArray, expected: ByteArray): String=runBlocking { lock.withLock {
-        val request=JSONObject().put("v",2).put("id","session-profile").put("op","install_profile")
-            .put("params",JSONObject().put("envelope",JSONObject(String(body,Charsets.UTF_8)))).toString().toByteArray()
+    fun installSessionProfile(body: ByteArray, expected: ByteArray, selection: JSONObject?=null): String=runBlocking { lock.withLock {
+        val params=JSONObject().put("envelope",JSONObject(String(body,Charsets.UTF_8)))
+        if(selection!=null) params.put("selection",selection)
+        val request=JSONObject().put("v",2).put("id","session-profile").put("op",if(selection==null) "install_profile" else "install_selected_profile")
+            .put("params",params).toString().toByteArray()
         var code=""
-        store!!.update { old ->
+        val saved = store!!.update { old ->
             val before=scope(old)
             val prior=JSONObject(String(before,Charsets.UTF_8));val next=JSONObject(String(expected,Charsets.UTF_8))
             val changed=listOf("account_scope","device_key_thumbprint","profile_variant").any { prior.getString(it)!=next.getString(it) }
-            if(changed && CoreStatus.phase !in setOf("STOPPED","FAILED")) error("SESSION_PROFILE_SWITCH_REQUIRES_STOP")
+            if((changed||selection!=null) && CoreStatus.phase !in setOf("STOPPED","FAILED")) error("SESSION_PROFILE_SWITCH_REQUIRES_STOP")
             val result=transition(old,request,expected)
             code=result.getJSONObject("response").getString("code")
             result.getJSONObject("state").toString().toByteArray()
-        }.fill(0)
+        }
+        try { reconcileExpiry(saved) } finally { saved.fill(0) }
         code
     } }
+    fun sessionSelectionReceipt(): JSONObject? {
+        val data=transaction(JSONObject().put("v",2).put("id","selection-receipt").put("op","session_selection_status")
+            .put("params",JSONObject()).toString().toByteArray()).getJSONObject("response").getJSONObject("data")
+        return if(data.isNull("selection")) null else data.getJSONObject("selection")
+    }
+    fun clearSessionProfile(guest: Boolean) {
+        val cleared = runBlocking { lock.withLock {
+            var changed = false
+            val saved = store!!.update { raw ->
+                val current = JSONObject(String(scope(raw), Charsets.UTF_8))
+                if (current.getString("profile_variant").startsWith("singbox-guest-") != guest) raw.copyOf()
+                else {
+                    val request = """{"v":2,"id":"clear-guest-profile","op":"clear_profile","params":{}}""".toByteArray()
+                    val next = transition(raw, request)
+                    changed = true
+                    next.getJSONObject("state").toString().toByteArray()
+                }
+            }
+            try { if (changed) reconcileExpiry(saved) } finally { saved.fill(0) }
+            changed
+        } }
+        if (cleared && (CoreStatus.savedProfileActive || CoreStatus.savedStartPending)) CoreStatus.activeService?.let { service ->
+            service.startService(android.content.Intent(service, NetodeVpnService::class.java).setAction(NetodeVpnService.STOP))
+        }
+    }
     private fun transition(old: ByteArray, request: ByteArray, expected: ByteArray=scope(old)): JSONObject {
-        check(configured()) { "TRUST_UNCONFIGURED" }
-        val raw = Netapi.coreTransaction(old, request, debugRoot.toByteArray(), expected, clock())
+        if (!configured()) {
+            val operation = JSONObject(String(request, Charsets.UTF_8)).getString("op")
+            check(productionTrustConfigured() && operation in setOf("metadata_status", "install_metadata")) {
+                "TRUST_UNCONFIGURED"
+            }
+        }
+        val raw = Netapi.coreTransaction(old, request, pinnedRoot(), expected, clock())
         try { return JSONObject(String(raw, Charsets.UTF_8)) } finally { raw.fill(0) }
     }
-    fun transaction(request: ByteArray, cancelled: () -> Boolean = { false }): JSONObject = runBlocking { lock.withLock {
+    fun transaction(request: ByteArray, cancelled: () -> Boolean = { false },
+        validate: (JSONObject) -> Unit = {}): JSONObject = runBlocking { lock.withLock {
         var result: JSONObject? = null
         val state = store!!.update { old ->
             check(!cancelled()) { "START_CANCELLED" }
             val next = transition(old, request)
+            validate(next)
             check(!cancelled()) { "START_CANCELLED" }
             next.also { result = it }.getJSONObject("state").toString().toByteArray()
         }
-        state.fill(0)
+        try {
+            val op = JSONObject(String(request, Charsets.UTF_8)).getString("op")
+            if (op in setOf("install_profile", "install_selected_profile", "clear_profile",
+                    "install_trust", "rotate_root", "install_metadata")) reconcileExpiry(state)
+        } finally { state.fill(0) }
         result!!
     } }
-    fun prepareStart(endpoint: String, cancelled: () -> Boolean = { false }): Pair<String, String> {
-        val request = JSONObject().put("v", 2).put("id", "service-start").put("op", "start")
+    private fun startRequest(endpoint: String): ByteArray =
+        JSONObject().put("v", 2).put("id", "service-start").put("op", "start")
             .put("params", JSONObject().put("endpoint_id", endpoint)).toString().toByteArray()
-        val result = transaction(request, cancelled)
+
+    fun previewStart(endpoint: String): String = runBlocking { lock.withLock {
+        val raw = store!!.read()
+        try { transition(raw, startRequest(endpoint)).getString("config") } finally { raw.fill(0) }
+    } }
+
+    fun selectedRoutingPreset(): ByteArray = runBlocking { lock.withLock {
+        val raw = store!!.read()
+        try { Netapi.selectedRoutingPreset(raw, pinnedRoot(), clock()) ?: byteArrayOf() }
+        finally { raw.fill(0) }
+    } }
+
+    fun prepareStart(endpoint: String, expectedConfig: String? = null,
+        cancelled: () -> Boolean = { false }): Pair<String, String> {
+        val result = transaction(startRequest(endpoint), cancelled) {
+            check(expectedConfig == null || it.getString("config") == expectedConfig) { "SERVER_PROFILE_CHANGED" }
+        }
         return result.getString("config") to result.getString("node")
     }
     fun profileStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "service-profile")
         .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray())
         .getJSONObject("response").getJSONObject("data")
+
+    private val expiryRequest = """{"v":2,"id":"subscription-expiry","op":"profile_expiry_status","params":{}}""".toByteArray()
+
+    private fun readDeadline(raw: ByteArray): SubscriptionDeadline? {
+        val data = try {
+            transition(raw, expiryRequest).getJSONObject("response").getJSONObject("data")
+        } catch (failure: Exception) {
+            if (failureCode(failure) in setOf("NO_SAVED_PROFILE", "TRUST_REJECTED", "SIGNATURE_REJECTED",
+                    "SCOPE_REJECTED", "PROFILE_TIME_INVALID")) return null
+            throw failure
+        }
+        return SubscriptionDeadline(data.getString("scope_key"), data.getLong("entitlement_until"),
+            data.getLong("observed_at"), data.getBoolean("guest"))
+    }
+
+    private fun reconcileExpiry(raw: ByteArray) {
+        try {
+            CoreSubscriptionExpiry.reconcile(checkNotNull(application), readDeadline(raw))
+        } catch (_: Exception) {
+            android.util.Log.w("NetodeCore", "EXPIRY_REMINDERS_UNAVAILABLE")
+        }
+    }
+
+    fun expiryStatus(): JSONObject = runBlocking { lock.withLock {
+        val raw = store!!.read()
+        try {
+            val deadline = readDeadline(raw)
+            if (deadline != null && deadline.now >= deadline.until) runCatching {
+                CoreSubscriptionExpiry.deliverDue(checkNotNull(application), deadline)
+            }
+            JSONObject().put("expired", deadline != null && deadline.now >= deadline.until)
+                .put("guest", deadline?.guest == true)
+        } finally { raw.fill(0) }
+    } }
+
+    fun deliverExpiry(extras: android.os.PersistableBundle, cancelled: () -> Boolean): Boolean = runBlocking { lock.withLock {
+        if (cancelled()) return@withLock false
+        val raw = store!!.read()
+        try { CoreSubscriptionExpiry.deliver(checkNotNull(application), readDeadline(raw), extras, cancelled) }
+        finally { raw.fill(0) }
+    } }
+    fun newServerProbe(ids: ByteArray,connect: Boolean,preferFirst: Boolean,current: String,platform: xyz.netode.netapi.ProbePlatform): xyz.netode.netapi.ProbeSession=runBlocking {lock.withLock {
+        val raw=store!!.read()
+        try {Netapi.newProbeSession(raw,pinnedRoot(),scope(raw),clock(),ids,connect,preferFirst,current,platform)} finally {raw.fill(0);ids.fill(0)}
+    }}
     fun recoveryEndpoint(alwaysOn: Boolean): String {
         val status = profileStatus()
-        check(alwaysOn || status.getBoolean("recovery_desired")) { "RECOVERY_DISABLED" }
+        if (alwaysOn) return CoreServers.cachedEndpoint(status)
+        check(status.getBoolean("recovery_desired")) { "RECOVERY_DISABLED" }
         val ids = status.getJSONArray("endpoint_ids")
         val selected = if (status.isNull("recovery_endpoint")) null else status.getString("recovery_endpoint")
         if (selected != null) {
             check((0 until ids.length()).any { ids.getString(it) == selected }) { "NO_SAVED_PROFILE" }
             return selected
         }
-        check(alwaysOn && ids.length() > 0) { "NO_SAVED_PROFILE" }
-        return ids.getString(0)
+        error("NO_SAVED_PROFILE")
     }
     fun disableRecovery() {
         if (!configured()) return
@@ -123,6 +300,16 @@ internal object CoreRuntime {
             "FETCH_POLICY_REJECTED", "FETCH_TRUST_UNAVAILABLE", "FETCH_JOB_EXISTS", "FETCH_JOB_MISSING", "FETCH_BUSY", "RATE_LIMITED",
             "SESSION_DEVICE_KEY_UNAVAILABLE", "SESSION_KEY_INVALID", "SESSION_STATE_INVALID", "SESSION_CANCELLED", "SESSION_REQUIRED",
             "SESSION_ALREADY_EXISTS", "SESSION_OPERATION_PENDING", "SESSION_NO_PENDING_OPERATION", "SESSION_RESPONSE_REJECTED",
-            "SESSION_PROFILE_SWITCH_REQUIRES_STOP", "SESSION_JOB_EXISTS", "SESSION_JOB_MISSING", "SESSION_BUSY", "SESSION_COMMIT_IN_PROGRESS")) code else "CORE_UNAVAILABLE"
+            "LOGOUT_VPN_STOP_TIMEOUT",
+            "SESSION_PROFILE_SWITCH_REQUIRES_STOP", "SESSION_JOB_EXISTS", "SESSION_JOB_MISSING", "SESSION_BUSY", "SESSION_COMMIT_IN_PROGRESS",
+            "SERVER_CHECK_BUSY","SERVER_NETWORK_CHANGED","FETCH_NETWORK_UNAVAILABLE","APP_ROUTING_STORAGE_UNAVAILABLE","APP_ROUTING_OWN_OR_SYSTEM_UID",
+            "APP_ROUTING_CONFLICT","APP_ROUTING_BUSY","APP_ROUTING_APP_UNAVAILABLE","APP_ROUTING_CONFIRM_DIRECT",
+            "APP_ROUTING_CONFIRM_LOCKDOWN","APP_ROUTING_REQUIRES_LOCKDOWN","APP_ROUTING_REQUIRES_STOP",
+            "DESTINATION_RULE_INVALID", "DESTINATION_RULE_CONFLICT", "DESTINATION_RULE_STRICT",
+            "DESTINATION_RULE_STALE", "DESTINATION_RULE_LIMIT", "DESTINATION_RULE_STORAGE",
+            "NETWORK_SETTINGS_STALE", "NETWORK_SETTINGS_STORAGE",
+            "SUBSCRIPTION_FORMAT_UNSUPPORTED","SUBSCRIPTION_DOWNLOAD_FAILED","CLASSIC_IMPORT_BUSY",
+            "NO_CLASSIC_SUBSCRIPTION","CLASSIC_SUBSCRIPTION_CHANGED","CLASSIC_PROFILE_LIMIT","NETODE_GUEST_LINK","GUEST_UPGRADE_REQUIRED",
+            "TRIAL_OFFER_CHANGED")) code else "CORE_UNAVAILABLE"
     }
 }

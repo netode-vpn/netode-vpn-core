@@ -111,7 +111,10 @@ func ComposeLab(raw []byte) (string, error) {
 			},
 		}},
 		"route": map[string]any{
-			"rules": []any{map[string]any{"ip_version": 6, "action": "reject"}},
+			"rules": []any{
+				map[string]any{"ip_version": 6, "action": "reject"},
+				map[string]any{"ip_cidr": []string{"198.18.0.0/15"}, "action": "reject"},
+			},
 			"final": "proxy", "auto_detect_interface": true,
 		},
 	}

@@ -20,6 +20,9 @@ const (
 	MaxSequence      = uint64(1<<53 - 1)
 	Profile          = "profile"
 	Bootstrap        = "bootstrap"
+	RoutingPreset    = "routing-preset"
+	Update           = "update"
+	UpdatePolicy     = "update-policy"
 )
 
 var (
@@ -166,10 +169,12 @@ func Verify(raw []byte, authority Authority, scope Scope, now time.Time) (Object
 
 func payloadType(kind string) string { return "application/vnd.netode." + kind + ".v1+json" }
 
-func validKind(kind string) bool { return kind == Profile || kind == Bootstrap }
+func validKind(kind string) bool {
+	return kind == Profile || kind == Bootstrap || kind == RoutingPreset || kind == Update || kind == UpdatePolicy
+}
 
 func validScope(kind string, scope Scope) bool {
-	if kind == Bootstrap {
+	if kind != Profile && validKind(kind) {
 		return scope == (Scope{})
 	}
 	thumbprint, err := base64.RawURLEncoding.Strict().DecodeString(scope.DeviceKeyThumbprint)

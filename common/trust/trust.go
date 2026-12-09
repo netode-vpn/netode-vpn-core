@@ -196,14 +196,20 @@ func Verify(raw []byte, root Root, now time.Time) (Delegation, [32]byte, error) 
 	}
 	_ = json.Unmarshal(p, &fields)
 	seen := map[string]bool{}
+	roleByKey := map[string]string{}
 	for i, r := range d.Roles {
-		if envelope.ExactMembers(fields.Roles[i], "kid", "type", "epoch", "max_seq", "public_key", "not_before", "not_after") != nil || !identifier(r.KeyID) || seen[r.KeyID] || (r.Kind != envelope.Profile && r.Kind != envelope.Bootstrap) || r.Epoch == 0 || r.Epoch > envelope.MaxSequence || r.MaxSequence == 0 || r.MaxSequence > envelope.MaxSequence || r.NotBefore < d.IssuedAt || r.NotAfter > d.ExpiresAt || r.NotAfter <= r.NotBefore || r.NotAfter-r.NotBefore > 90*86400 {
+		if envelope.ExactMembers(fields.Roles[i], "kid", "type", "epoch", "max_seq", "public_key", "not_before", "not_after") != nil || !identifier(r.KeyID) || seen[r.KeyID] || (r.Kind != envelope.Profile && r.Kind != envelope.Bootstrap && !isolatedRole(r.Kind)) || r.Epoch == 0 || r.Epoch > envelope.MaxSequence || r.MaxSequence == 0 || r.MaxSequence > envelope.MaxSequence || r.NotBefore < d.IssuedAt || r.NotAfter > d.ExpiresAt || r.NotAfter <= r.NotBefore || r.NotAfter-r.NotBefore > 90*86400 {
 			return fail()
 		}
 		key, err := public(r.PublicKey)
 		if err != nil {
 			return fail()
 		}
+		priorKind := roleByKey[string(key)]
+		if priorKind != "" && priorKind != r.Kind && (isolatedRole(priorKind) || isolatedRole(r.Kind)) {
+			return fail()
+		}
+		roleByKey[string(key)] = r.Kind
 		for _, k := range root.Keys {
 			rk, _ := public(k.PublicKey)
 			if string(key) == string(rk) {
@@ -220,6 +226,9 @@ func Verify(raw []byte, root Root, now time.Time) (Delegation, [32]byte, error) 
 		revoked[id] = true
 	}
 	return d, sha256.Sum256(envelope.PAE(w.PayloadType, p)), nil
+}
+func isolatedRole(kind string) bool {
+	return kind == envelope.RoutingPreset || kind == envelope.Update || kind == envelope.UpdatePolicy
 }
 func (d Delegation) Authority(id, kind string) (envelope.Authority, error) {
 	for _, r := range d.Roles {

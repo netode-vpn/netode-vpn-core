@@ -1,0 +1,20 @@
+<resources>
+    <string name="vpn_quick_tile_label" translatable="false">Netode VPN</string>
+    <string name="support_reply_channel">Netode support</string>
+    <string name="support_reply_notification">A new reply is available in Netode support.</string>
+    <string name="vpn_notification_channel">VPN connection</string>
+    <string name="expiry_notification_channel">Subscription reminders</string>
+    <string name="expiry_notification_title">Netode subscription</string>
+    <string name="expiry_notification_three_days">Your subscription expires within 3 days. Open Netode to renew.</string>
+    <string name="expiry_notification_one_day">Your subscription expires within 1 day. Open Netode to renew.</string>
+    <string name="expiry_notification_expired">Your subscription has expired. Open Netode to renew.</string>
+    <string name="expiry_notification_guest_soon">The subscription is ending. Ask the owner to renew it or sign in.</string>
+    <string name="expiry_notification_guest_expired">The subscription has expired. Ask the owner to renew it or sign in.</string>
+    <string name="vpn_notification_title">Network connection</string>
+    <string name="vpn_notification_starting">Starting VPN…</string>
+    <string name="vpn_notification_running">VPN tunnel started. Internet access is checked separately.</string>
+    <string name="vpn_notification_stopping">Stopping VPN…</string>
+    <string name="vpn_notification_retrying">VPN is disconnected. Retrying…</string>
+    <string name="vpn_notification_failed">Could not start VPN</string>
+    <string name="vpn_notification_checking">Checking VPN state…</string>
+</resources>

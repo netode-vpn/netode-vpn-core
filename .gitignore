@@ -1,4 +1,5 @@
 *.aar
+android/libs/netcore-build.properties
 *.jar
 coverage.out
 **/build/

@@ -1,0 +1,67 @@
+package direct
+
+import (
+	"context"
+	"errors"
+	"net"
+	"reflect"
+	"syscall"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing-box/option"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+)
+
+type lanSocketBinder interface {
+	BindLANSocket(fd int, address []byte) error
+}
+
+type lanOutbound struct {
+	outbound.Adapter
+	binder      lanSocketBinder
+	connections adapter.ConnectionManager
+}
+
+func newLANOutbound(ctx context.Context, tag string, options option.DialerOptions) (adapter.Outbound, error) {
+	if !reflect.DeepEqual(options, option.DialerOptions{}) {
+		return nil, errors.New("LAN outbound does not accept dialer options")
+	}
+	binder, _ := service.FromContext[adapter.PlatformInterface](ctx).(lanSocketBinder)
+	return &lanOutbound{
+		Adapter:     outbound.NewAdapter(C.TypeDirect, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+		binder:      binder,
+		connections: service.FromContext[adapter.ConnectionManager](ctx),
+	}, nil
+}
+
+func (h *lanOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	if h.binder == nil || !destination.Addr.Is4() || !destination.Addr.IsPrivate() ||
+		destination.Port == 0 || destination.Port == 53 || destination.Port == 853 {
+		return nil, errors.New("LAN destination unavailable")
+	}
+	dialer := net.Dialer{
+		Timeout: C.TCPConnectTimeout,
+		Control: func(_, _ string, conn syscall.RawConn) error {
+			var bindErr error
+			if err := conn.Control(func(fd uintptr) {
+				bindErr = h.binder.BindLANSocket(int(fd), destination.Addr.AsSlice())
+			}); err != nil {
+				return err
+			}
+			return bindErr
+		},
+	}
+	conn, err := dialer.DialContext(ctx, N.NetworkName(network)+"4", destination.String())
+	if err == nil && h.connections != nil {
+		conn = h.connections.TrackConn(conn)
+	}
+	return conn, err
+}
+
+func (h *lanOutbound) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	return nil, errors.New("LAN UDP requires a connected socket")
+}

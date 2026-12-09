@@ -18,6 +18,8 @@ import (
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
+	"netode.local/netcore/common/update"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,6 +46,7 @@ type FetchSession struct {
 	scope   envelope.Scope
 	sample  cache.Sample
 	created time.Time
+	apk     *update.Artifact
 }
 
 func NewFetchSession(state, request, pinnedRoot, sessionScope, clock []byte, platform FetchPlatform) (*FetchSession, error) {
@@ -67,7 +70,22 @@ func NewFetchSession(state, request, pinnedRoot, sessionScope, clock []byte, pla
 	if err != nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
-	nodes, manifest, err := cache.PrepareFetch(state, pin, scope, sample)
+	var apk *update.Artifact
+	if params.Operation == "app_update_apk" {
+		target, _ := update.DecodeTarget(params.UpdateTarget)
+		apk, err = cache.SelectUpdate(state, pin, sample, target)
+		if err != nil {
+			return nil, errors.New(cache.Code(err))
+		}
+		if apk == nil || apk.SHA256 != params.UpdateSHA256 {
+			return nil, errors.New("UPDATE_CHANGED")
+		}
+	}
+	prepare := cache.PrepareFetch
+	if params.UsesPublicTransport() {
+		prepare = cache.PrepareMobileFetch
+	}
+	nodes, manifest, err := prepare(state, pin, scope, sample)
 	if err != nil {
 		return nil, errors.New(cache.Code(err))
 	}
@@ -76,10 +94,35 @@ func NewFetchSession(state, request, pinnedRoot, sessionScope, clock []byte, pla
 		return nil, errors.New("FETCH_TRUST_UNAVAILABLE")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &FetchSession{ctx: ctx, cancel: cancel, params: params, state: append([]byte{}, state...), pin: pin, scope: scope, sample: sample, created: time.Now()}
+	s := &FetchSession{ctx: ctx, cancel: cancel, params: params, state: append([]byte{}, state...), pin: pin, scope: scope, sample: sample, created: time.Now(), apk: apk}
 	s.client = fetch.Client{Roots: roots, Nodes: nodes, Edges: manifest.Edges, Dial: func(ctx context.Context, node profile.Endpoint, address string) (net.Conn, error) {
 		return dialNode(ctx, node, address, platform)
 	}, Validate: s.validate}
+	if params.UsesPublicTransport() {
+		if fetch.ValidateMobileRealm("production", "api_health", manifest.Edges) != nil {
+			cancel()
+			clear(s.state)
+			return nil, errors.New("FETCH_POLICY_REJECTED")
+		}
+		s.client.MobileRealm = "production"
+		s.client.DirectDial = func(ctx context.Context, target string) (net.Conn, error) {
+			ip, port, err := net.SplitHostPort(target)
+			if err != nil || port != "443" || !fetch.PublicIP(ip) {
+				return nil, fetch.ErrPolicy
+			}
+			dialer := net.Dialer{ControlContext: func(ctx context.Context, _ string, _ string, raw syscall.RawConn) error {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var protectErr error
+				if err := raw.Control(func(fd uintptr) { protectErr = platform.ProtectNode(int32(fd)) }); err != nil {
+					return err
+				}
+				return protectErr
+			}}
+			return dialer.DialContext(ctx, "tcp", target)
+		}
+	}
 	return s, nil
 }
 func (s *FetchSession) Cancel() {
@@ -89,10 +132,15 @@ func (s *FetchSession) Cancel() {
 	if !s.ran {
 		clear(s.state)
 		s.params.Bearer = ""
+		clear(s.params.Report)
+		clear(s.params.Ticket)
 		s.client.Nodes = nil
 	}
 }
 func (s *FetchSession) Run() ([]byte, error) {
+	if s.apk != nil {
+		return nil, errors.New("FETCH_POLICY_REJECTED")
+	}
 	s.mu.Lock()
 	if s.ran {
 		s.mu.Unlock()
@@ -116,20 +164,74 @@ func (s *FetchSession) Run() ([]byte, error) {
 	encoded, err := json.Marshal(result)
 	clear(result.Body)
 	s.params.Bearer = ""
+	clear(s.params.Report)
+	clear(s.params.Ticket)
 	s.client.Nodes = nil
 	return encoded, err
+}
+
+// RunAPK streams to an application-owned temporary file.
+func (s *FetchSession) RunAPK(path string) (string, error) {
+	s.mu.Lock()
+	if s.ran || s.apk == nil {
+		s.mu.Unlock()
+		return "", errors.New("FETCH_POLICY_REJECTED")
+	}
+	s.ran = true
+	s.mu.Unlock()
+	defer s.Cancel()
+	defer clear(s.state)
+	defer func() { s.client.Nodes = nil }()
+	file, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return "", errors.New("UPDATE_STORAGE_FAILED")
+	}
+	status := s.client.DownloadAPK(s.ctx, *s.apk, file)
+	if err := file.Close(); err != nil && status == "OK" {
+		return "", errors.New("UPDATE_STORAGE_FAILED")
+	}
+	return status, nil
 }
 func (s *FetchSession) validate(body []byte, node profile.Endpoint) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
 	switch s.params.Operation {
-	case "profile":
-		request, _ := json.Marshal(map[string]any{"v": 2, "id": "fetch-verify", "op": "install_profile", "params": map[string]any{"envelope": json.RawMessage(body)}})
+	case "diagnostic_report", "anonymous_support":
+		return fetch.ValidateDiagnosticReceipt(body, s.params.Idempotency)
+	case "registration_caps":
+		var caps struct {
+			V       int   `json:"v"`
+			Enabled *bool `json:"registration_enabled"`
+		}
+		if envelope.ExactMembers(body, "v", "registration_enabled") != nil || envelope.DecodeStrict(body, &caps) != nil || caps.V != 1 || caps.Enabled == nil {
+			return fetch.ErrPolicy
+		}
+	case "profile", "app_update_manifest", "app_update_policy":
+		op := "install_profile"
+		if s.params.Operation == "app_update_manifest" {
+			op = "install_update_manifest"
+		}
+		if s.params.Operation == "app_update_policy" {
+			op = "install_update_policy"
+		}
+		request, err := json.Marshal(map[string]any{"v": 2, "id": "fetch-verify", "op": op, "params": map[string]any{"envelope": json.RawMessage(body)}})
+		if err != nil {
+			return fetch.ErrPolicy
+		}
 		sample := s.sample
 		sample.Elapsed += time.Since(s.created).Milliseconds()
-		_, err := cache.Apply(s.state, request, s.pin, s.scope, sample)
+		result, err := cache.Apply(s.state, request, s.pin, s.scope, sample)
+		clear(result.State)
 		return err
+	case "api_health":
+		var denied struct {
+			V     int    `json:"v"`
+			Error string `json:"error"`
+		}
+		if envelope.ExactMembers(body, "v", "error") != nil || envelope.DecodeStrict(body, &denied) != nil || denied.V != 1 || denied.Error != "invalid_token" {
+			return fetch.ErrPolicy
+		}
 	case "health":
 		var health struct {
 			V      int    `json:"v"`

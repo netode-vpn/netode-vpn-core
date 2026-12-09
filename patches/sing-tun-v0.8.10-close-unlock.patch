@@ -1,0 +1,35 @@
+--- a/stack_gvisor_lazy.go
++++ b/stack_gvisor_lazy.go
+@@ -145,8 +145,10 @@
+ 			c.request.Complete(true)
+ 			c.handshakeErr = net.ErrClosed
+ 			c.handshakeDone = true
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		} else if c.handshakeErr != nil {
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		}
+ 		c.handshakeAccess.Unlock()
+@@ -163,8 +165,10 @@
+ 			c.request.Complete(true)
+ 			c.handshakeErr = net.ErrClosed
+ 			c.handshakeDone = true
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		} else if c.handshakeErr != nil {
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		}
+ 		c.handshakeAccess.Unlock()
+@@ -181,8 +185,10 @@
+ 			c.request.Complete(true)
+ 			c.handshakeErr = net.ErrClosed
+ 			c.handshakeDone = true
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		} else if c.handshakeErr != nil {
++			c.handshakeAccess.Unlock()
+ 			return nil
+ 		}
+ 		c.handshakeAccess.Unlock()

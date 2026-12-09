@@ -7,6 +7,13 @@ The module proxy archive for this version differed from that Git tree; the
 native build deliberately uses the recorded source tree, not that archive.
 
 JNI bindings are generated with `github.com/sagernet/gomobile` v0.1.12.
+sing-tun v0.8.10 is included in `upstream/sing-tun` under its retained LICENSE.
+The upstream module sum and complete file inventory are recorded in
+`patches/sing-tun-source.json`. Netode changes only `stack_gvisor_lazy.go`
+among Go sources (close mutex release and CloseWrite half-close) and adds its
+regression test. Two .gitignore rules are reordered to keep README tracked.
+The two reviewed patches and their original/canonical-LF hashes are in `patches/`.
+No third-party copyright or license headers were removed.
 The native build enables `engine_singbox`, `with_gvisor`, `with_quic`,
 `with_utls`, `with_clash_api`, `badlinkname`, and `tfogo_checklinkname0`.
 The Clash tracker constructor is required by libbox's service startup; no

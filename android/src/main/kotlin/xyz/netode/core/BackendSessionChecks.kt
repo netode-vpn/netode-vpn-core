@@ -15,6 +15,9 @@ internal object BackendSessionChecks {
         val dir=context.noBackupFilesDir.resolve(alias).apply {mkdirs()};val file=dir.resolve("state.bin")
         val now=System.currentTimeMillis()/1000;var drop=true;var count=0;var passed=0;var wrongRealm=false
         val responses=HashMap<String,JSONObject>();val password="12345678"
+        var vpnStopped = false
+        var logoutCalls = 0
+        var clearedProfiles = 0
         fun secret(n: Int)=DeviceIdentity.encode(ByteArray(32){n.toByte()})
         val wire=object: SessionWire {
             override fun cancel() { }
@@ -22,8 +25,13 @@ internal object BackendSessionChecks {
                 check(request.getString("_realm")=="production" && !request.has("_staging"))
                 val op=request.getString("operation")
                 if(op=="profile") return JSONObject().put("code","OK").put("body",Base64.encodeToString("{}".toByteArray(),Base64.NO_WRAP))
-                if(op=="logout") return JSONObject().put("code","OK")
-                if(op=="password_login") check(request.getString("password")==password)
+                if (op == "logout") {
+                    check(vpnStopped && clearedProfiles == 0)
+                    vpnStopped = false
+                    logoutCalls++
+                    return JSONObject().put("code", if (logoutCalls == 1) "FETCH_UNAVAILABLE" else "OK")
+                }
+                if(op=="password_login") check(request.getString("password")==password && request.getString("subscription_id").isEmpty())
                 val id=request.getString("idempotency_key")
                 val response=responses[id] ?: run {
                     count++
@@ -43,11 +51,11 @@ internal object BackendSessionChecks {
             val expected=JSONObject(String(scope,Charsets.UTF_8))
             check(expected.getString("account_scope")=="1" && expected.getString("profile_variant")=="singbox-v1")
             installed++;"OK"
-        })
+        }, clearSessionProfile = { clearedProfiles++ }, stopVpnBeforeLogout = { vpnStopped = true })
         var manager: SessionManager?=null
         try {
             manager=create();val thumb=manager!!.identity.thumb
-            check(manager!!.passwordLogin("account@example.org",password,"1",{false})=="FETCH_UNAVAILABLE");passed++
+            check(manager!!.passwordLogin("account@example.org",password,"",{false})=="FETCH_UNAVAILABLE");passed++
             check(manager!!.status().getString("pending_operation")=="password_login");passed++
             check(!String(file.readBytes(),Charsets.ISO_8859_1).contains(password));passed++
             manager!!.close();manager=create();check(manager!!.identity.thumb==thumb);passed++
@@ -55,10 +63,14 @@ internal object BackendSessionChecks {
             manager!!.close();manager=create()
             check(manager!!.refresh({false})=="SESSION_UPDATED" && count==2);passed++
             check(manager!!.profile({false})=="OK" && installed==1);passed++
-            check(manager!!.logout({false})=="SESSION_LOGGED_OUT" && !manager!!.status().getBoolean("authenticated"));passed++
+            check(manager!!.logout({false}) == "FETCH_UNAVAILABLE" && logoutCalls == 1 && clearedProfiles == 0)
+            check(manager!!.status().getString("pending_operation") == "logout");passed++
+            manager!!.close();manager=create()
+            check(manager!!.retry({false}) == "SESSION_LOGGED_OUT" && logoutCalls == 2 && clearedProfiles == 2)
+            check(!manager!!.status().getBoolean("authenticated"));passed++
             wrongRealm=true
             var rejected=false
-            try {manager!!.passwordLogin("account@example.org",password,"1",{false})} catch(_: Exception) {rejected=true}
+            try {manager!!.passwordLogin("account@example.org",password,"",{false})} catch(_: Exception) {rejected=true}
             check(rejected && !manager!!.status().getBoolean("authenticated"));passed++
             check(manager!!.abortLogin({false})=="SESSION_LOGIN_ABORTED" && manager!!.status().isNull("pending_operation"));passed++
             passed

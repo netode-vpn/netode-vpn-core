@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"netode.local/netcore/common/account"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
 	"netode.local/netcore/common/trust"
+	"netode.local/netcore/common/update"
+	"strings"
 	"time"
 )
 
@@ -42,14 +45,21 @@ type SavedProfile struct {
 	FreshAt int64    `json:"fresh_at"`
 }
 type State struct {
-	V           int                   `json:"v"`
-	Clock       Clock                 `json:"clock"`
-	Roots       []Accepted            `json:"roots"`
-	Delegation  *Accepted             `json:"delegation"`
-	Profile     *SavedProfile         `json:"profile"`
-	Checkpoints []envelope.Checkpoint `json:"checkpoints"`
-	Recovery    *Recovery             `json:"recovery,omitempty"`
-	Bootstrap   *SavedProfile         `json:"bootstrap,omitempty"`
+	V                int                   `json:"v"`
+	Clock            Clock                 `json:"clock"`
+	Roots            []Accepted            `json:"roots"`
+	Delegation       *Accepted             `json:"delegation"`
+	Profile          *SavedProfile         `json:"profile"`
+	Checkpoints      []envelope.Checkpoint `json:"checkpoints"`
+	Recovery         *Recovery             `json:"recovery,omitempty"`
+	Bootstrap        *SavedProfile         `json:"bootstrap,omitempty"`
+	Selections       []ServerSelection     `json:"selections,omitempty"`
+	SessionSelection *SessionSelection     `json:"session_selection,omitempty"`
+	RoutingPreset    *SavedProfile         `json:"routing_preset,omitempty"`
+	ReviewedPreset   *SavedProfile         `json:"reviewed_routing_preset,omitempty"`
+	SelectedPreset   *SavedProfile         `json:"selected_routing_preset,omitempty"`
+	UpdateManifest   *SavedProfile         `json:"update_manifest,omitempty"`
+	UpdatePolicy     *SavedProfile         `json:"update_policy,omitempty"`
 }
 
 // Local intent, authenticated by the platform store; never supplied by a mirror.
@@ -87,15 +97,117 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	}
 	switch r.Op {
-	case "capabilities", "status", "stop", "profile_status", "bootstrap_status", "clear_profile", "session_status", "session_refresh", "session_retry", "session_profile", "session_logout", "session_abort_login", "session_self_test", "session_staging_self_test", "session_backend_self_test":
+	case "session_trial_offer":
+		if envelope.ExactMembers(r.Params) != nil {
+			return r, ErrRequest
+		}
+	case "session_trial_activate":
+		if _, err := account.DecodeTrialLimits(r.Params); err != nil {
+			return r, ErrRequest
+		}
+	case "classic_status", "classic_fallback", "guest_subscription_status", "session_guest_upgrade",
+		"session_guest_profile", "session_guest_subscription", "session_guest_discard", "session_guest_cancel":
+		if envelope.ExactMembers(r.Params) != nil {
+			return r, ErrRequest
+		}
+	case "classic_refresh", "classic_remove", "classic_rename", "classic_promotion_status", "session_guest_from_classic":
+		var p struct {
+			ID    string `json:"profile_id"`
+			Title string `json:"title,omitempty"`
+		}
+		fields := []string{"profile_id"}
+		if r.Op == "classic_rename" {
+			fields = append(fields, "title")
+		}
+		if envelope.ExactMembers(r.Params, fields...) != nil || envelope.DecodeStrict(r.Params, &p) != nil || !profile.ValidID(p.ID) ||
+			(r.Op == "classic_rename" && !profile.ValidLabel(p.Title, 80, false)) {
+			return r, ErrRequest
+		}
+	case "session_guest_session":
+		var p struct {
+			Source string `json:"source"`
+		}
+		if envelope.ExactMembers(r.Params, "source") != nil || envelope.DecodeStrict(r.Params, &p) != nil || len(p.Source) < 1 || len(p.Source) > 4096 {
+			return r, ErrRequest
+		}
+	case "classic_import":
+		var p struct {
+			Source    string `json:"source"`
+			AllowHTTP bool   `json:"allow_http"`
+		}
+		if envelope.ExactMembers(r.Params, "source", "allow_http") != nil || envelope.DecodeStrict(r.Params, &p) != nil || len(p.Source) < 1 || len(p.Source) > 8192 {
+			return r, ErrRequest
+		}
+	case "classic_connect", "classic_server_check":
+		var p struct {
+			Revision string `json:"revision"`
+			Index    *int   `json:"index"`
+		}
+		if envelope.ExactMembers(r.Params, "revision", "index") != nil || envelope.DecodeStrict(r.Params, &p) != nil ||
+			!profile.ValidID(p.Revision) || p.Index == nil || *p.Index < 0 || *p.Index >= 64 {
+			return r, ErrRequest
+		}
+	case "session_selection_status":
+		if string(r.Params) != "{}" {
+			return r, ErrRequest
+		}
+	case "session_select_subscription":
+		var p struct {
+			ID string `json:"subscription_id"`
+		}
+		if envelope.ExactMembers(r.Params, "subscription_id") != nil || envelope.DecodeStrict(r.Params, &p) != nil {
+			return r, ErrRequest
+		}
+		if _, ok := profile.SubscriptionVariant(p.ID); !ok {
+			return r, ErrRequest
+		}
+	case "install_selected_profile":
+		var p struct {
+			Envelope  json.RawMessage  `json:"envelope"`
+			Selection SessionSelection `json:"selection"`
+		}
+		if envelope.ExactMembers(r.Params, "envelope", "selection") != nil || envelope.DecodeStrict(r.Params, &p) != nil || !validSessionSelection(p.Selection) {
+			return r, ErrRequest
+		}
+		var fields map[string]json.RawMessage
+		_ = json.Unmarshal(r.Params, &fields)
+		if envelope.ExactMembers(fields["selection"], "operation_tag", "session", "subscription_id") != nil {
+			return r, ErrRequest
+		}
+	case "billing_status", "session_billing_plans", "app_routing_status", "app_routing_apps", "ack_app_routing_notice", "capabilities", "status", "stop", "profile_status", "profile_expiry_status", "server_status", "bootstrap_status", "metadata_status", "metadata_refresh", "metadata_self_test", "maintenance_status", "maintenance_debug_run", "clear_profile", "session_status", "subscriptions_status", "session_subscriptions", "subscription_status", "session_subscription", "session_refresh", "session_retry", "session_profile", "session_logout", "session_abort_login", "session_self_test", "session_staging_self_test", "session_backend_self_test", "routing_preset_status":
 		if string(r.Params) != "{}" {
 			var p map[string]json.RawMessage
 			if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
 				return r, ErrRequest
 			}
 		}
-	case "install_trust", "rotate_root", "install_profile", "install_bootstrap":
+	case "app_update_status":
+		if _, err := update.DecodeTarget(r.Params); err != nil {
+			return r, ErrRequest
+		}
+	case "app_update_policy_status":
+		if _, err := update.DecodePolicyTarget(r.Params); err != nil {
+			return r, ErrRequest
+		}
+	case "install_trust", "rotate_root", "install_profile", "install_bootstrap", "install_routing_preset", "install_update_manifest", "install_update_policy":
 		if envelope.ExactMembers(r.Params, "envelope") != nil {
+			return r, ErrRequest
+		}
+	case "routing_preset_policy":
+		var p map[string]json.RawMessage
+		if json.Unmarshal(r.Params, &p) != nil || p == nil || len(p) != 0 {
+			return r, ErrRequest
+		}
+	case "select_routing_preset":
+		if _, err := parsePresetSelection(r.Params); err != nil {
+			return r, err
+		}
+	case "review_routing_preset":
+		if _, err := parsePresetReview(r.Params); err != nil {
+			return r, err
+		}
+	case "install_metadata":
+		if envelope.ExactMembers(r.Params, "bundle") != nil {
 			return r, ErrRequest
 		}
 	case "start":
@@ -108,8 +220,56 @@ func ParseRequest(raw []byte) (Request, error) {
 		if envelope.DecodeStrict(r.Params, &p) != nil || len(p.ID) < 1 || len(p.ID) > 64 {
 			return r, ErrRequest
 		}
+	case "set_app_routing":
+		if !validAppRouting(r.Params) {
+			return r, ErrRequest
+		}
+	case "destination_rules_status", "preview_destination_rule", "add_destination_rule", "remove_destination_rule", "apply_destination_rules":
+		if !validDestinationRouting(r.Op, r.Params) {
+			return r, ErrRequest
+		}
+	case "network_settings_status", "set_network_mtu", "set_network_lan", "apply_network_settings":
+		if !validNetworkSettings(r.Op, r.Params) {
+			return r, ErrRequest
+		}
+	case "set_server_preferences":
+		var p ServerSelection
+		if envelope.ExactMembers(r.Params, "mode", "host_id", "country", "favorites", "favorites_only") != nil || envelope.DecodeStrict(r.Params, &p) != nil || !validSelection(p) {
+			return r, ErrRequest
+		}
+	case "server_check":
+		withTemporaryAuto := envelope.ExactMembers(r.Params, "connect", "temporary_auto") == nil
+		if !withTemporaryAuto && envelope.ExactMembers(r.Params, "connect") != nil {
+			return r, ErrRequest
+		}
+		var p struct {
+			Connect       *bool `json:"connect"`
+			TemporaryAuto *bool `json:"temporary_auto"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || p.Connect == nil ||
+			withTemporaryAuto && (p.TemporaryAuto == nil || *p.TemporaryAuto && !*p.Connect) {
+			return r, ErrRequest
+		}
 	case "fetch":
 		if _, err := fetch.ParseParams(r.Params); err != nil {
+			return r, ErrRequest
+		}
+	case "session_billing_quote":
+		var p struct {
+			Plan         string `json:"plan_id"`
+			Method       string `json:"payment_method"`
+			Subscription string `json:"subscription_id"`
+			Revision     string `json:"catalog_revision"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "plan_id", "payment_method", "subscription_id", "catalog_revision") != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "billing_quote", Access: "internal-access", Plan: p.Plan, PaymentMethod: p.Method, Subscription: p.Subscription, CatalogRevision: p.Revision})
+		if _, err := fetch.ParseMobile(encoded); err != nil {
+			return r, ErrRequest
+		}
+	case "email_verification_self_test", "account_status", "session_account_info", "session_email_resend", "devices_status", "session_devices", "checkout_state", "checkout_open", "session_checkout_create", "session_checkout_resume", "session_checkout_status", "session_google_challenge", "session_google_link_challenge", "session_tg_start", "session_tg_link_start", "app_policy_status":
+		if envelope.ExactMembers(r.Params) != nil {
 			return r, ErrRequest
 		}
 	case "session_login":
@@ -124,18 +284,117 @@ func ParseRequest(raw []byte) (Request, error) {
 		if _, e := fetch.ParseMobile(encoded); e != nil {
 			return r, ErrRequest
 		}
-	case "session_staging_login", "session_password_login":
+	case "session_pair_claim":
+		var p struct {
+			Credential string `json:"credential"`
+			Mode       string `json:"mode"`
+		}
+		if envelope.ExactMembers(r.Params, "credential", "mode") != nil || envelope.DecodeStrict(r.Params, &p) != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "pair_claim", PairCredential: p.Credential,
+			PairMode: p.Mode, ClaimKey: strings.Repeat("A", 43), DeviceName: "Android"})
+		defer clear(encoded)
+		if _, err := fetch.ParseMobile(encoded); err != nil {
+			return r, ErrRequest
+		}
+	case "session_google", "session_google_link":
+		var p struct {
+			Token string `json:"id_token"`
+			Key   string `json:"operation_key"`
+		}
+		if envelope.ExactMembers(r.Params, "id_token", "operation_key") != nil || envelope.DecodeStrict(r.Params, &p) != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "google", GoogleIDToken: p.Token, Idempotency: p.Key})
+		defer clear(encoded)
+		if _, err := fetch.ParseMobile(encoded); err != nil {
+			return r, ErrRequest
+		}
+	case "session_telegram_code", "session_tg_link_code":
+		var p struct {
+			Code string `json:"code"`
+		}
+		if envelope.ExactMembers(r.Params, "code") != nil || envelope.DecodeStrict(r.Params, &p) != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{
+			Operation: "telegram_code", TelegramCode: p.Code, DeviceName: "Android", Idempotency: "abcdefghijklmnop",
+		})
+		defer clear(encoded)
+		if _, err := fetch.ParseMobile(encoded); err != nil {
+			return r, ErrRequest
+		}
+	case "session_device_revoke":
+		var params struct {
+			DeviceID string `json:"device_id"`
+		}
+		if envelope.ExactMembers(r.Params, "device_id") != nil || envelope.DecodeStrict(r.Params, &params) != nil || !account.DeviceID(params.DeviceID) {
+			return r, ErrRequest
+		}
+	case "session_password_change":
+		var p struct {
+			Current string `json:"current_password"`
+			New     string `json:"new_password"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "current_password", "new_password") != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "password_change", CurrentPassword: p.Current, NewPassword: p.New,
+			Access: "control-session", Idempotency: strings.Repeat("A", 43)})
+		defer clear(encoded)
+		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_email_password":
+		var p struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "email", "password") != nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "email_password", Email: p.Email, Password: p.Password,
+			Access: "control-session", Idempotency: strings.Repeat("A", 43)})
+		defer clear(encoded)
+		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_register":
+		var p struct {
+			Email    string  `json:"email"`
+			Password string  `json:"password"`
+			Referral *string `json:"referral_code"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "email", "password", "referral_code") != nil || p.Referral == nil {
+			return r, ErrRequest
+		}
+		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: "register", Email: p.Email, Password: p.Password, ReferralCode: *p.Referral, Idempotency: "abcdefghijklmnop"})
+		if _, e := fetch.ParseMobile(encoded); e != nil {
+			return r, ErrRequest
+		}
+	case "session_staging_login", "session_password_login", "session_account_login":
 		var p struct {
 			Email        string `json:"email"`
 			Password     string `json:"password"`
 			Subscription string `json:"subscription_id"`
 		}
-		if envelope.DecodeStrict(r.Params, &p) != nil || envelope.ExactMembers(r.Params, "email", "password", "subscription_id") != nil {
+		exact := envelope.ExactMembers(r.Params, "email", "password", "subscription_id")
+		if (r.Op == "session_password_login" || r.Op == "session_account_login") && envelope.ExactMembers(r.Params, "email", "password") == nil {
+			exact = nil
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil || exact != nil {
+			return r, ErrRequest
+		}
+		if p.Subscription == "" && envelope.ExactMembers(r.Params, "email", "password") != nil {
 			return r, ErrRequest
 		}
 		operation := "staging_login"
 		if r.Op == "session_password_login" {
 			operation = "password_login"
+		}
+		if r.Op == "session_account_login" {
+			operation = "account_login"
 		}
 		encoded, _ := json.Marshal(fetch.MobileRequest{Operation: operation, Email: p.Email, Password: p.Password, Subscription: p.Subscription, Idempotency: "abcdefghijklmnop"})
 		if _, e := fetch.ParseMobile(encoded); e != nil {
@@ -160,7 +419,32 @@ func ParseRequest(raw []byte) (Request, error) {
 				return r, ErrRequest
 			}
 		}
-	case "fetch_status", "cancel_fetch", "session_job_status", "cancel_session":
+	case "session_subscription_link":
+		var p struct {
+			ID string `json:"subscription_id"`
+		}
+		if envelope.ExactMembers(r.Params, "subscription_id") != nil || envelope.DecodeStrict(r.Params, &p) != nil {
+			return r, ErrRequest
+		}
+		if _, ok := profile.SubscriptionVariant(p.ID); !ok {
+			return r, ErrRequest
+		}
+	case "session_support_list":
+		if envelope.ExactMembers(r.Params) != nil {
+			return r, ErrRequest
+		}
+	case "session_support_open":
+		var p struct {
+			Subject string `json:"subject"`
+			Message string `json:"message"`
+			Key     string `json:"idempotency_key"`
+		}
+		if envelope.ExactMembers(r.Params, "subject", "message", "idempotency_key") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil || !fetch.ValidSupportInput(p.Subject, p.Message, p.Key) {
+			return r, ErrRequest
+		}
+	case "fetch_status", "cancel_fetch", "session_job_status", "cancel_session", "cancel_server_check",
+		"classic_server_status", "cancel_classic_server_check", "subscription_link_take":
 		var p struct {
 			JobID string `json:"job_id"`
 		}
@@ -225,6 +509,19 @@ func read(raw []byte, pin trust.Root) (State, map[uint64]trust.Root, error) {
 	}
 	if s.Recovery != nil && (len(s.Recovery.EndpointID) < 1 || len(s.Recovery.EndpointID) > 64) {
 		return s, nil, ErrState
+	}
+	if len(s.Selections) > 8 {
+		return s, nil, ErrState
+	}
+	if s.SessionSelection != nil && (!validSessionSelection(*s.SessionSelection) || s.Profile == nil) {
+		return s, nil, ErrState
+	}
+	selectionKeys := map[string]bool{}
+	for _, p := range s.Selections {
+		if !validSelection(p) || len(p.ScopeKey) != 64 || selectionKeys[p.ScopeKey] {
+			return s, nil, ErrState
+		}
+		selectionKeys[p.ScopeKey] = true
 	}
 	roots := map[uint64]trust.Root{pin.Version: pin}
 	current := pin
@@ -327,7 +624,7 @@ func verifiedCached(s State, roots map[uint64]trust.Root, scope envelope.Scope, 
 	}
 	return b, nil
 }
-func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
+func trustedCached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
 	b, e := verifiedCached(s, roots, scope, n)
 	if e != nil {
 		return b, e
@@ -349,6 +646,14 @@ func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64)
 		if id == signed.Signatures[0].KeyID {
 			return b, trust.ErrTrust
 		}
+	}
+	return b, nil
+}
+
+func cached(s State, roots map[uint64]trust.Root, scope envelope.Scope, n int64) (profile.Bundle, error) {
+	b, e := trustedCached(s, roots, scope, n)
+	if e != nil {
+		return b, e
 	}
 	if n >= b.OfflineUntil || n >= b.EntitlementUntil {
 		return b, envelope.ErrTime
@@ -378,6 +683,90 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 	_ = json.Unmarshal(r.Params, &input)
 	current := roots[pin.Version+uint64(len(s.Roots))]
 	switch r.Op {
+	case "install_metadata":
+		var p struct {
+			Bundle json.RawMessage `json:"bundle"`
+		}
+		if envelope.DecodeStrict(r.Params, &p) != nil {
+			return Result{}, ErrRequest
+		}
+		return applyMetadata(stateRaw, p.Bundle, r.ID, pin, scope, sample)
+	case "metadata_status":
+		status, err := metadataStatus(s, roots, n)
+		if err != nil {
+			return Result{}, err
+		}
+		result.Response.Data = status
+	case "install_update_manifest":
+		changed, err := installUpdateManifest(&s, roots, current.Version, n, input.Envelope)
+		if err != nil {
+			return Result{}, err
+		}
+		mutated = changed
+		if !changed {
+			result.Response.Code = "UNCHANGED"
+		}
+	case "app_update_status":
+		target, _ := update.DecodeTarget(r.Params)
+		artifact, err := updateCandidate(s, roots, current.Version, n, target)
+		if err != nil {
+			return Result{}, err
+		}
+		result.Response.Data = map[string]any{"available": artifact != nil, "artifact": artifact}
+	case "install_update_policy":
+		changed, err := installUpdatePolicy(&s, roots, current.Version, n, input.Envelope)
+		if err != nil {
+			return Result{}, err
+		}
+		mutated = changed
+		if !changed {
+			result.Response.Code = "UNCHANGED"
+		}
+	case "app_update_policy_status":
+		target, _ := update.DecodePolicyTarget(r.Params)
+		result.Response.Data = criticalUpdateStatus(s, roots, current.Version, n, target)
+	case "install_routing_preset":
+		changed, err := installRoutingPreset(&s, roots, current.Version, n, input.Envelope)
+		if err != nil {
+			return Result{}, err
+		}
+		mutated = changed
+		if !changed {
+			result.Response.Code = "UNCHANGED"
+		}
+	case "routing_preset_policy", "select_routing_preset":
+		if r.Op == "select_routing_preset" {
+			version, _ := parsePresetSelection(r.Params)
+			if version == (presetVersion{}) {
+				s.SelectedPreset = nil
+			} else {
+				obj := usablePreset(s, roots, current.Version, n, s.ReviewedPreset)
+				cp := obj.Checkpoint()
+				if cp.Epoch != version.Epoch || cp.Sequence != version.Sequence {
+					return Result{}, envelope.ErrRollback
+				}
+				s.SelectedPreset = s.ReviewedPreset
+			}
+			mutated = true
+		}
+		result.Response.Data = presetPolicy(s, roots, current.Version, n)
+	case "routing_preset_status", "review_routing_preset":
+		status, err := routingPresetStatus(s, roots, current.Version, n)
+		if err != nil {
+			return Result{}, err
+		}
+		if r.Op == "review_routing_preset" {
+			review, _ := parsePresetReview(r.Params)
+			if !status.Available || review.Epoch != status.Epoch || review.Sequence != status.Sequence {
+				return Result{}, envelope.ErrRollback
+			}
+			s.ReviewedPreset = s.RoutingPreset
+			mutated = true
+			status.Pending = false
+			status.Added = status.Added[:0]
+			status.Removed = status.Removed[:0]
+		}
+		result.Response.Data = status
 	case "stop":
 		if s.Recovery != nil {
 			s.Recovery.Desired = false
@@ -424,7 +813,18 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		}
 		s.Delegation = &Accepted{input.Envelope, n}
 		mutated = true
-	case "install_profile":
+	case "install_profile", "install_selected_profile":
+		var receipt *SessionSelection
+		if r.Op == "install_selected_profile" {
+			var p struct {
+				Selection SessionSelection `json:"selection"`
+			}
+			_ = json.Unmarshal(r.Params, &p)
+			if !matchesSessionSelection(p.Selection, scope) {
+				return Result{}, ErrRequest
+			}
+			receipt = &p.Selection
+		}
 		if s.Delegation == nil {
 			return Result{}, trust.ErrTrust
 		}
@@ -451,6 +851,10 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 				return Result{}, ErrState
 			}
 			result.Response.Code = "UNCHANGED"
+			if receipt != nil {
+				s.SessionSelection = receipt
+				mutated = true
+			}
 			break
 		}
 		if !changed {
@@ -464,7 +868,15 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		} else {
 			s.Checkpoints[index] = o.Checkpoint()
 		}
+		if previous, ok, err := StoredScope(stateRaw, pin); err == nil && ok {
+			inheritGuestSelection(&s, previous, scope, bundle)
+		}
 		s.Profile = &SavedProfile{Accepted{input.Envelope, n}, *s.Delegation, n}
+		if receipt != nil {
+			s.SessionSelection = receipt
+		} else if s.SessionSelection != nil && !matchesSessionSelection(*s.SessionSelection, scope) {
+			s.SessionSelection = nil
+		}
 		if s.Recovery != nil {
 			present := false
 			for _, endpoint := range bundle.Endpoints {
@@ -474,11 +886,27 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 				}
 			}
 			if !present {
-				s.Recovery.EndpointID = bundle.Endpoints[0].ID
+				if selection(s, scope).Mode == "fixed" {
+					s.Recovery.Desired = false
+				} else {
+					s.Recovery.EndpointID = bundle.Endpoints[0].ID
+				}
 			}
 		}
 		mutated = true
-	case "start", "profile_status":
+	case "profile_expiry_status":
+		b, err := trustedCached(s, roots, scope, n)
+		if err != nil {
+			return Result{}, err
+		}
+		result.Response.Data = map[string]any{
+			"entitlement_until": b.EntitlementUntil,
+			"observed_at":       n,
+			"expired":           n >= b.EntitlementUntil,
+			"guest":             strings.HasPrefix(scope.ProfileVariant, "singbox-guest-"),
+			"scope_key":         scopeKey(scope),
+		}
+	case "start", "profile_status", "set_server_preferences":
 		b, err := cached(s, roots, scope, n)
 		if err != nil {
 			return Result{}, err
@@ -487,6 +915,41 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		for _, endpoint := range b.Endpoints {
 			ids = append(ids, endpoint.ID)
 		}
+		if r.Op == "set_server_preferences" {
+			var p ServerSelection
+			_ = json.Unmarshal(r.Params, &p)
+			p.ScopeKey = scopeKey(scope)
+			hosts := map[string]bool{}
+			countries := map[string]bool{}
+			for _, h := range catalog(b) {
+				hosts[h.ID] = true
+				countries[h.Country] = true
+			}
+			if p.HostID != "" && !hosts[p.HostID] || p.Country != "" && !countries[p.Country] {
+				return Result{}, ErrRequest
+			}
+			for _, id := range p.Favorites {
+				if !hosts[id] {
+					return Result{}, ErrRequest
+				}
+			}
+			index := -1
+			for i, old := range s.Selections {
+				if old.ScopeKey == p.ScopeKey {
+					index = i
+					break
+				}
+			}
+			if index < 0 {
+				if len(s.Selections) >= 8 {
+					s.Selections = s.Selections[1:]
+				}
+				s.Selections = append(s.Selections, p)
+			} else {
+				s.Selections[index] = p
+			}
+			mutated = true
+		}
 		var selected any
 		desired := false
 		if s.Recovery != nil {
@@ -494,6 +957,8 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 			desired = s.Recovery.Desired
 		}
 		result.Response.Data = map[string]any{"endpoint_ids": ids, "offline_until": b.OfflineUntil, "refresh_due": n >= b.RefreshAfter, "fresh_at": s.Profile.FreshAt, "recovery_endpoint": selected, "recovery_desired": desired}
+		result.Response.Data.(map[string]any)["hosts"] = catalog(b)
+		result.Response.Data.(map[string]any)["selection"] = selection(s, scope)
 		if r.Op == "start" {
 			var p struct {
 				ID string `json:"endpoint_id"`
@@ -508,8 +973,19 @@ func Apply(stateRaw, requestRaw []byte, pin trust.Root, scope envelope.Scope, sa
 		}
 	case "clear_profile":
 		s.Profile = nil
+		s.SessionSelection = nil
 		s.Recovery = nil
 		mutated = true
+	case "session_selection_status":
+		var receipt any
+		if s.SessionSelection != nil {
+			stored, ok, err := StoredScope(stateRaw, pin)
+			if err != nil || !ok || !matchesSessionSelection(*s.SessionSelection, stored) {
+				return Result{}, ErrState
+			}
+			receipt = s.SessionSelection
+		}
+		result.Response.Data = map[string]any{"selection": receipt}
 	case "install_bootstrap":
 		if s.Delegation == nil {
 			return Result{}, trust.ErrTrust

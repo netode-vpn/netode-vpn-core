@@ -13,6 +13,23 @@ import (
 
 var testTime = time.Unix(1800000000, 0)
 
+func TestPasswordLoginSubscriptionMayBeOmittedButNotEmpty(t *testing.T) {
+	for _, params := range []map[string]any{
+		{"email": "account@example.org", "password": "12345678"},
+		{"email": "account@example.org", "password": "12345678", "subscription_id": "1"},
+	} {
+		if _, e := ParseRequest(labfixture.Request("login", "session_password_login", params)); e != nil {
+			t.Fatal("valid login rejected", e)
+		}
+	}
+	for _, sub := range []any{"", nil, 1, "0", "01", "-1"} {
+		params := map[string]any{"email": "account@example.org", "password": "12345678", "subscription_id": sub}
+		if _, e := ParseRequest(labfixture.Request("login", "session_password_login", params)); e == nil {
+			t.Fatal("malformed subscription accepted")
+		}
+	}
+}
+
 func install(t *testing.T) ([]byte, []byte, Sample) {
 	t.Helper()
 	sample := Sample{testTime.Unix(), 1000, 3}
@@ -57,6 +74,52 @@ func TestCacheRestoreExpiryRollbackAndRepeat(t *testing.T) {
 	sample = Sample{testTime.Unix() - 1, 5, 4}
 	if _, e = Apply(state, start, labfixture.Root(), labfixture.Scope(), sample); !errors.Is(e, ErrClock) {
 		t.Fatalf("reboot rollback accepted: %v", e)
+	}
+}
+
+func TestExpiryStatusUsesSignedEntitlementAfterOfflineWindow(t *testing.T) {
+	state, _, sample := install(t)
+	scope := labfixture.Scope()
+	scope.ProfileVariant = "singbox-guest-17-v1"
+	b := labfixture.Bundle(testTime, labfixture.Endpoint())
+	b.EntitlementUntil += 86400
+	req := labfixture.Request("profile", "install_profile", map[string]any{
+		"envelope": json.RawMessage(labfixture.Profile(testTime, 11, b, scope)),
+	})
+	installed, err := Apply(state, req, labfixture.Root(), scope, sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := labfixture.Request("expiry", "profile_expiry_status", map[string]any{})
+	start := labfixture.Request("start", "start", map[string]any{"endpoint_id": "lab-node"})
+	for _, tc := range []struct {
+		unix    int64
+		expired bool
+	}{{b.OfflineUntil, false}, {b.EntitlementUntil - 1, false}, {b.EntitlementUntil, true}} {
+		sample.Elapsed = 1000 + (tc.unix-testTime.Unix())*1000
+		got, err := Apply(installed.State, status, labfixture.Root(), scope, sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := got.Response.Data.(map[string]any)
+		if data["entitlement_until"] != b.EntitlementUntil || data["observed_at"] != tc.unix ||
+			data["expired"] != tc.expired || data["guest"] != true || data["scope_key"] != scopeKey(scope) {
+			t.Fatalf("unexpected expiry status: %v", data)
+		}
+		if _, err := Apply(installed.State, start, labfixture.Root(), scope, sample); !errors.Is(err, envelope.ErrTime) {
+			t.Fatalf("expired offline profile can start: %v", err)
+		}
+	}
+	revoke := labfixture.Request("revoke", "install_trust", map[string]any{
+		"envelope": json.RawMessage(labfixture.Delegation(testTime, 2, []string{"lab-profile"})),
+	})
+	sample.Elapsed = 1000
+	revoked, err := Apply(installed.State, revoke, labfixture.Root(), scope, sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Apply(revoked.State, status, labfixture.Root(), scope, sample); !errors.Is(err, trust.ErrTrust) {
+		t.Fatalf("revoked profile still authorizes notifications: %v", err)
 	}
 }
 func TestCacheScopeRevocationAndClear(t *testing.T) {

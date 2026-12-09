@@ -1,0 +1,19 @@
+<resources>
+    <string name="support_reply_channel">Поддержка Netode</string>
+    <string name="support_reply_notification">В поддержке Netode появился новый ответ.</string>
+    <string name="vpn_notification_channel">Подключение VPN</string>
+    <string name="expiry_notification_channel">Срок подписки</string>
+    <string name="expiry_notification_title">Подписка Netode</string>
+    <string name="expiry_notification_three_days">Подписка закончится в ближайшие 3 дня. Откройте Netode, чтобы продлить её.</string>
+    <string name="expiry_notification_one_day">Подписка закончится в ближайшие сутки. Откройте Netode, чтобы продлить её.</string>
+    <string name="expiry_notification_expired">Подписка закончилась. Откройте Netode, чтобы продлить её.</string>
+    <string name="expiry_notification_guest_soon">Подписка заканчивается. Попросите владельца продлить её или войдите.</string>
+    <string name="expiry_notification_guest_expired">Подписка закончилась. Попросите владельца продлить её или войдите.</string>
+    <string name="vpn_notification_title">Сетевое подключение</string>
+    <string name="vpn_notification_starting">Запускаем VPN…</string>
+    <string name="vpn_notification_running">Туннель VPN запущен. Доступ в интернет проверяется отдельно.</string>
+    <string name="vpn_notification_stopping">Останавливаем VPN…</string>
+    <string name="vpn_notification_retrying">VPN не подключён. Повторяем попытку…</string>
+    <string name="vpn_notification_failed">Не удалось запустить VPN</string>
+    <string name="vpn_notification_checking">Проверяем состояние VPN…</string>
+</resources>

@@ -1,0 +1,17 @@
+{
+  "sing_tun_version": "v0.8.10",
+  "module_sum": "h1:1Kc1hr8/2YcnQrW00fWxt6LTnj1xYQO96ZcrhV7V3As=",
+  "go_mod_sum": "h1:QvarqUtHfj1ULaRR+6kZOS/OoCE+pYGq67A5tyIy+dQ=",
+  "source_sha256": "b588849c4e73ddb37de2fc7619c0927bf87cb4114bdde422245422dae8b40bb6",
+  "go_version": "go1.26.0",
+  "gomobile_version": "v0.1.12",
+  "sing_box_commit": "78b2e12fbdd85e6ec956647d6f79cf0bba85c6ba",
+  "patched_source_sha256_lf": {
+    "mutex": "1cdb4d3ddbee951d0eee4e374e718049b027cb7cea0aa2dec823968268e68287",
+    "mutex-and-half-close": "2fe3c1f71b43d55c3e1ad97502a07b5d9a2cb78d8b5fd408103ab204b9ed3d82"
+  },
+  "patched_source_sha256": {
+    "mutex": "10778a1511c2978815964a082ad92ba076ca882bb53bfaa847cb4069d50c16ab",
+    "mutex-and-half-close": "fdebe1e3bd5ea8ae990c889bc52aa843146441566eae1ab2dfd1d23d529a0006"
+  }
+}

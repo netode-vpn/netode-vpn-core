@@ -60,6 +60,102 @@ func TestMobileProofPolicyRejectsBeforeDial(t *testing.T) {
 		t.Fatal("URL override accepted")
 	}
 }
+
+func TestTelegramCodeUsesDeviceProofOnMobileSessionRoute(t *testing.T) {
+	var calls atomic.Int32
+	s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != "POST" || r.URL.Path != "/api/m/v1/auth/session" ||
+			r.Header.Get("Idempotency-Key") != "abcdefghijklmnop" || r.Header.Get("DPoP") != "public-test-proof" {
+			t.Error("unexpected Telegram login request metadata")
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+			len(body) != 3 || body["method"] != "telegram_code" ||
+			body["code"] != "ABCD-EFGH-JKLM" || body["device_name"] != "Pixel" {
+			t.Error("incorrect Telegram code request body")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"v":1,"error":"invalid_credentials"}`))
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	client := fetch.Client{
+		MobileRealm: "production", Roots: roots,
+		Edges:    []fetch.Edge{{ID: "primary", ServerName: "api.example", Addresses: []string{"93.184.216.34"}, Pins: []string{pin}}},
+		Validate: func([]byte, profile.Endpoint) error { return nil },
+		DirectDial: func(ctx context.Context, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+		},
+	}
+	req := fetch.MobileRequest{Operation: "telegram_code", Idempotency: "abcdefghijklmnop",
+		TelegramCode: "ABCD-EFGH-JKLM", DeviceName: "Pixel"}
+	sign := func(method, target, access, nonce string) (string, error) {
+		if method != "POST" || target != "https://api.example/api/m/v1/auth/session" || access != "" {
+			t.Error("unexpected Telegram proof target")
+		}
+		return "public-test-proof", nil
+	}
+	if result := client.RunMobile(context.Background(), req, sign); result.Code != "AUTH_REQUIRED" || calls.Load() != 1 {
+		t.Fatal(result.Code)
+	}
+	client.MobileRealm = "staging"
+	if result := client.RunMobile(context.Background(), req, sign); result.Code != "FETCH_POLICY_REJECTED" || calls.Load() != 1 {
+		t.Fatal("Telegram code leaked to staging realm")
+	}
+}
+func TestGoogleUsesDeviceProofOnMobileSessionRoute(t *testing.T) {
+	key := strings.Repeat("A", 43)
+	req := fetch.MobileRequest{Operation: "google", Idempotency: key, GoogleIDToken: "YQ.Yg.Yw"}
+	for _, result := range []struct {
+		status int
+		reply  string
+		code   string
+	}{
+		{409, "google_email_conflict", "GOOGLE_EMAIL_CONFLICT"},
+		{503, "google_unavailable", "GOOGLE_UNAVAILABLE"},
+	} {
+		t.Run(result.code, func(t *testing.T) {
+			var hits atomic.Int32
+			s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				if r.Method != "POST" || r.URL.Path != "/api/m/v1/auth/session" ||
+					r.Header.Get("Idempotency-Key") != key || r.Header.Get("DPoP") != "test-proof" ||
+					r.Header.Get("Authorization") != "" {
+					t.Error("incorrect Google session request metadata")
+				}
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil ||
+					len(body) != 2 || body["method"] != "google" || body["id_token"] != req.GoogleIDToken {
+					t.Error("incorrect Google session request body")
+				}
+				w.WriteHeader(result.status)
+				_, _ = w.Write([]byte(`{"v":1,"error":"` + result.reply + `"}`))
+			})
+			roots := x509.NewCertPool()
+			roots.AddCert(ca)
+			client := fetch.Client{
+				MobileRealm: "production", Roots: roots,
+				Edges:    []fetch.Edge{{ID: "primary", ServerName: "api.example", Addresses: []string{"93.184.216.34", "93.184.216.35"}, Pins: []string{pin}}},
+				Validate: func([]byte, profile.Endpoint) error { return nil },
+				DirectDial: func(ctx context.Context, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+				},
+			}
+			sign := func(string, string, string, string) (string, error) { return "test-proof", nil }
+			if reply := client.RunMobile(context.Background(), req, sign); reply.Code != result.code || hits.Load() != 1 {
+				t.Fatal(reply.Code)
+			}
+			client.MobileRealm = "staging"
+			if reply := client.RunMobile(context.Background(), req, sign); reply.Code != "FETCH_POLICY_REJECTED" || hits.Load() != 1 {
+				t.Fatal("Google ID token reached an unapproved transport realm")
+			}
+		})
+	}
+}
+
 func TestMobileTerminalResponsesAreNotRetried(t *testing.T) {
 	for _, status := range []int{400, 401, 403, 409, 429} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -70,7 +166,8 @@ func TestMobileTerminalResponsesAreNotRetried(t *testing.T) {
 					w.Header().Set("Retry-After", "120")
 				}
 				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"v":1,"error":"invalid_token"}`))
+				errorCode := map[int]string{400: "invalid_request", 401: "invalid_token", 403: "subscription_inactive", 409: "operation_conflict", 429: "rate_limited"}[status]
+				_, _ = w.Write([]byte(`{"v":1,"error":"` + errorCode + `"}`))
 			})
 			roots := x509.NewCertPool()
 			roots.AddCert(ca)

@@ -5,10 +5,12 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.RouteInfo
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.system.Os
 import android.system.OsConstants
 import xyz.netode.libbox.ConnectionOwner
@@ -22,13 +24,16 @@ import xyz.netode.libbox.StringIterator
 import xyz.netode.libbox.TunOptions
 import xyz.netode.libbox.WIFIState
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.security.KeyStore
 import java.util.Base64
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-internal class AndroidPlatform(private val service: NetodeVpnService) : PlatformInterface {
+internal class AndroidPlatform(private val service: NetodeVpnService,
+    private val diagnostics: NetworkDiagnostics?, private val reuseTun: Boolean = false) : PlatformInterface {
     private val connectivity = service.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
     private var callback: ConnectivityManager.NetworkCallback? = null
@@ -42,28 +47,78 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
     @Volatile private var selected: PhysicalNetwork? = null
     @Volatile private var listener: InterfaceUpdateListener? = null
     @Volatile private var closed = false
+    private val interfacePublisher=InterfacePublisher()
 
     private data class PhysicalNetwork(val network: Network, val properties: LinkProperties,
         val capabilities: NetworkCapabilities, val index: Int)
 
-    fun prepareNetwork(cancelled: () -> Boolean) {
+    internal fun selectedNetwork(): Network? = selected?.network
+
+    private fun PhysicalNetwork.isLanTransport(): Boolean =
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+
+    private fun RouteInfo.isOnLink(interfaceName: String?): Boolean =
+        interfaceName != null && getInterface() == interfaceName && gateway?.isAnyLocalAddress != false
+
+    private fun privatePrefixBits(address: InetAddress): Int? {
+        if (address !is Inet4Address) return null
+        val first = address.address[0].toInt() and 255
+        val second = address.address[1].toInt() and 255
+        return when {
+            first == 10 -> 8
+            first == 172 && second in 16..31 -> 12
+            first == 192 && second == 168 -> 16
+            else -> null
+        }
+    }
+
+    internal fun lanPrefixes(): String {
+        val physical = selected?.takeIf { it.isLanTransport() } ?: return ""
+        val link = physical.properties
+        return link.routes.mapNotNull { route ->
+            val prefix = route.destination
+            val privateBits = privatePrefixBits(prefix.address) ?: return@mapNotNull null
+            prefix.toString().takeIf {
+                prefix.prefixLength >= privateBits && route.isOnLink(link.interfaceName) &&
+                    link.linkAddresses.any { prefix.contains(it.address) }
+            }
+        }.distinct().sorted().joinToString(",")
+    }
+
+    private fun trace(kind: NetworkDiagnostics.Kind,network: Network?,value: Int=0) {
+        if(BuildConfig.DEBUG) diagnostics?.record(kind,SystemClock.elapsedRealtime(),network?.networkHandle,value)
+    }
+
+    fun prepareNetwork(previousPhysical: Network? = null, preferDefault: Boolean = false, cancelled: () -> Boolean) {
         val monitor = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                trace(NetworkDiagnostics.Kind.AVAILABLE,network)
                 synchronized(lock) { if (!closed) preferred = network }
             }
             override fun onCapabilitiesChanged(network: Network, value: NetworkCapabilities) {
+                // value bits: INTERNET=1, VALIDATED=2. No synchronous callback queries.
+                trace(NetworkDiagnostics.Kind.CAPABILITIES,network,
+                    (if(value.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) 1 else 0) or
+                    (if(value.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 2 else 0))
                 synchronized(lock) { if (!closed) { capabilities[network] = NetworkCapabilities(value); refreshSelection() } }
             }
             override fun onLinkPropertiesChanged(network: Network, value: LinkProperties) {
+                trace(NetworkDiagnostics.Kind.LINK,network)
                 synchronized(lock) { if (!closed) { properties[network] = value; refreshSelection() } }
             }
             override fun onLost(network: Network) {
+                trace(NetworkDiagnostics.Kind.LOST,network)
                 synchronized(lock) {
                     if (closed) return
                     capabilities.remove(network); properties.remove(network)
                     if (preferred == network) preferred = null
                     refreshSelection()
                 }
+            }
+            override fun onBlockedStatusChanged(network: Network,blocked: Boolean) {
+                // Observe only until an actual failure can be correlated with these events.
+                trace(if(blocked) NetworkDiagnostics.Kind.BLOCKED else NetworkDiagnostics.Kind.UNBLOCKED,network)
             }
         }
         synchronized(lock) {
@@ -73,12 +128,20 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
             if (Build.VERSION.SDK_INT >= 31) connectivity.registerBestMatchingNetworkCallback(request, monitor, networkHandler)
             else connectivity.requestNetwork(request, monitor, networkHandler)
             callback = monitor
+            val defaultNetwork = if (preferDefault) connectivity.activeNetwork else null
             for (network in connectivity.allNetworks) {
                 val caps = connectivity.getNetworkCapabilities(network) ?: continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
                 val props = connectivity.getLinkProperties(network) ?: continue
                 capabilities[network] = NetworkCapabilities(caps); properties[network] = props
                 if (preferred == null) preferred = network
+            }
+            if (preferDefault) {
+                preferred = listOfNotNull(defaultNetwork, previousPhysical).firstOrNull { it in capabilities }
+                    ?: capabilities.entries.firstOrNull { (_, caps) ->
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    }?.key ?: preferred
             }
             refreshSelection()
         }
@@ -102,6 +165,7 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
             return PhysicalNetwork(network, props, caps, index)
         }
         selected = preferred?.let { candidate(it) } ?: capabilities.keys.firstNotNullOfOrNull { candidate(it) }
+        trace(NetworkDiagnostics.Kind.SELECT,selected?.network)
         if (selected != null) ready.countDown()
         val activeListener = listener ?: return
         val ticket = monitorGeneration
@@ -112,32 +176,78 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
 
     override fun usePlatformAutoDetectInterfaceControl(): Boolean = true
     override fun autoDetectInterfaceControl(fd: Int) {
-        val network = selected?.network ?: throw IOException("Physical network unavailable")
-        if (!service.protect(fd)) throw IOException("Socket protection failed")
+        val network = selected?.network ?: run {
+            diagnostics?.recordBind(NetworkDiagnostics.BindResult.NO_NETWORK)
+            throw IOException("Physical network unavailable")
+        }
+        bindProtectedSocket(fd, network)
+    }
+
+    override fun bindLANSocket(fd: Int, address: ByteArray) {
+        val destination = InetAddress.getByAddress(address)
+        val privateBits = privatePrefixBits(destination) ?: throw IOException("LAN address is not private IPv4")
+        val physical = selected?.takeIf { it.isLanTransport() } ?: throw IOException("LAN link unavailable")
+        // Query the same Network we bind to. A stale route must never authorize a socket on a new link.
+        val link = connectivity.getLinkProperties(physical.network) ?: throw IOException("LAN link unavailable")
+        val route = link.routes.filter { it.destination.contains(destination) }
+            .maxByOrNull { it.destination.prefixLength }
+        if (route == null || route.destination.prefixLength < privateBits || !route.isOnLink(link.interfaceName) ||
+            link.linkAddresses.none { route.destination.contains(it.address) } || selected?.network != physical.network) {
+            throw IOException("LAN destination is not on the selected link")
+        }
+        bindProtectedSocket(fd, physical.network, localOnly = true)
+    }
+
+    private fun bindProtectedSocket(fd: Int, network: Network, localOnly: Boolean = false) {
+        if (!service.protect(fd)) {
+            diagnostics?.recordBind(NetworkDiagnostics.BindResult.PROTECT_FAILED)
+            throw IOException("Socket protection failed")
+        }
         // Duplicate only for the Java API; both fds reference the same socket.
         // Closing the duplicate leaves the engine-owned original intact.
-        ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+        try {
+            ParcelFileDescriptor.fromFd(fd).use {
+                network.bindSocket(it.fileDescriptor)
+                // Keep established LAN sockets on-link even if a gateway route changes.
+                if (localOnly) Os.setsockoptInt(it.fileDescriptor, OsConstants.IPPROTO_IP, OsConstants.IP_TTL, 1)
+            }
+        } catch(failure: Exception) {
+            diagnostics?.recordBind(NetworkDiagnostics.BindResult.BIND_FAILED)
+            throw failure
+        }
+        diagnostics?.recordBind(NetworkDiagnostics.BindResult.OK)
     }
 
     override fun openTun(options: TunOptions): Int {
         if (options.isHTTPProxyEnabled()) throw IOException("HTTP proxy is forbidden")
-        if (service.tun != null) throw IOException("TUN already exists")
+        val addresses = buildList {
+            val iterator = options.inet4Address
+            while (iterator.hasNext()) {
+                val address = iterator.next()
+                add(address.address() to address.prefix())
+            }
+            val ipv6 = options.inet6Address
+            if (!ipv6.hasNext()) add("fd00:6e65:746f::1" to 126)
+            while (ipv6.hasNext()) {
+                val address = ipv6.next()
+                add(address.address() to address.prefix())
+            }
+        }
+        val config = TunConfiguration(options.getMTU(), addresses, service.dnsServer)
+        if (reuseTun) return service.reuseTun(config)
+        check(service.tun == null) { "TUN already exists" }
         val builder = service.Builder().setSession("Netode Dev")
-            .setMtu(options.getMTU()).setBlocking(false)
+            .setMtu(config.mtu).setBlocking(false)
             .setUnderlyingNetworks(selected?.let { arrayOf(it.network) } ?: emptyArray())
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
-        val addresses = options.inet4Address
-        while (addresses.hasNext()) {
-            val address = addresses.next()
-            builder.addAddress(address.address(), address.prefix())
-        }
-        // Capture both families; the laboratory engine rejects IPv6 explicitly.
-        builder.addAddress("fd00:6e65:746f::1", 126)
+        for ((address, prefix) in config.addresses) builder.addAddress(address, prefix)
+        // Capture both families even if the current profile rejects IPv6.
         builder.addRoute("0.0.0.0", 0)
         builder.addRoute("::", 0)
-        builder.addDnsServer(service.dnsServer)
+        builder.addDnsServer(config.dns)
+        CoreAppRouting.apply(builder,service,checkNotNull(service.appRoutingSnapshot))
         val descriptor = builder.establish() ?: throw IOException("VPN consent unavailable")
-        service.tun = descriptor
+        service.installTun(descriptor, config)
         // libbox duplicates this fd; Kotlin owns the original and closes it
         // after engine shutdown. No server IP is excluded from the TUN routes.
         return descriptor.fd
@@ -150,11 +260,15 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
     }
 
     private fun publish(listener: InterfaceUpdateListener) {
+        if(closed||this.listener!==listener) return
         val physical = selected
         service.setUnderlyingNetworks(physical?.let { arrayOf(it.network) } ?: emptyArray())
-        if (physical == null) listener.updateDefaultInterface("", -1, false, false)
-        else listener.updateDefaultInterface(physical.properties.interfaceName, physical.index,
-            !physical.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED), false)
+        interfacePublisher.publish(physical?.network?.networkHandle,physical?.properties?.interfaceName.orEmpty(),
+            physical?.index?:-1,physical?.let {!it.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}?:false,false
+        ) {name,index,expensive,constrained ->
+            trace(if(index<0) NetworkDiagnostics.Kind.NATIVE_MISSING else NetworkDiagnostics.Kind.NATIVE_PRESENT,physical?.network,index)
+            listener.updateDefaultInterface(name,index,expensive,constrained)
+        }
     }
 
     override fun closeDefaultInterfaceMonitor(listener: InterfaceUpdateListener) { close() }
@@ -162,6 +276,7 @@ internal class AndroidPlatform(private val service: NetodeVpnService) : Platform
     fun close() {
         synchronized(lock) {
             if (closed) return
+            trace(NetworkDiagnostics.Kind.CLOSE,selected?.network)
             closed = true
             monitorGeneration++
             listener = null; selected = null

@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"netode.local/netcore/common/account"
+	"netode.local/netcore/common/billing"
 	"netode.local/netcore/common/cache"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/fetch"
 	"netode.local/netcore/common/profile"
+	"netode.local/netcore/common/subscription"
 	"netode.local/netcore/common/trust"
 	"sync"
 	"syscall"
@@ -67,7 +70,11 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
 	var expected envelope.Scope
-	if envelope.DecodeStrict(sessionScope, &expected) != nil || expected.DeviceKeyThumbprint != thumb || expected.ProfileVariant != "singbox-v1" {
+	if envelope.DecodeStrict(sessionScope, &expected) != nil {
+		return nil, errors.New("INVALID_CONTEXT")
+	}
+	_, selectedVariant := profile.VariantSubscription(expected.ProfileVariant)
+	if expected.DeviceKeyThumbprint != thumb || expected.ProfileVariant != "singbox-v1" && !(realm == "production" && (selectedVariant || profile.GuestVariant(expected.ProfileVariant))) {
 		return nil, errors.New("INVALID_CONTEXT")
 	}
 	prepare := cache.PrepareFetch
@@ -79,6 +86,9 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 		return nil, errors.New(cache.Code(e))
 	}
 	if fetch.ValidateMobileRealm(realm, r.Operation, m.Edges) != nil {
+		return nil, errors.New("FETCH_POLICY_REJECTED")
+	}
+	if r.Operation == "guest_session" && m.AuthorizeGuestSource(&r) != nil {
 		return nil, errors.New("FETCH_POLICY_REJECTED")
 	}
 	now, e := cache.CurrentTime(state, root, sample)
@@ -94,8 +104,109 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 	s.client = fetch.Client{MobileRealm: realm, Nodes: nodes, Edges: m.Edges, Roots: roots, Dial: func(ctx context.Context, n profile.Endpoint, target string) (net.Conn, error) {
 		return dialNode(ctx, n, target, platform)
 	}, Validate: func(body []byte, _ profile.Endpoint) error {
+		if r.Operation == "support_list" || r.Operation == "support_open" {
+			return fetch.ValidateSupportTickets(body, expected.AccountScope, thumb)
+		}
+		switch r.Operation {
+		case "account_close_password", "account_close_google", "account_close_telegram":
+			return fetch.ValidateAccountClosure(body)
+		case "account_close_tg_start":
+			return fetch.ValidateTelegramStart(body)
+		case "account_close_tg_poll":
+			return fetch.ValidateAccountClosurePoll(body)
+		}
+		if r.Operation == "tg_start" || r.Operation == "tg_link_start" {
+			return fetch.ValidateTelegramStart(body)
+		}
+		if r.Operation == "tg_poll" {
+			return fetch.ValidateApprovalPoll(body, thumb, now+int64(time.Since(created).Seconds()), 3)
+		}
+		if r.Operation == "tg_link_poll" {
+			return fetch.ValidateTelegramLinkPoll(body)
+		}
+		if r.Operation == "tg_link_code" || r.Operation == "tg_link_code_status" {
+			return fetch.ValidateTelegramCodeLink(body)
+		}
+		if r.Operation == "google_link" {
+			return fetch.ValidateGoogleLink(body)
+		}
+		if r.Operation == "pair_claim" {
+			return fetch.ValidatePairClaim(body)
+		}
+		if r.Operation == "pair_poll" {
+			return fetch.ValidateApprovalPoll(body, thumb, now+int64(time.Since(created).Seconds()), 2)
+		}
+		if r.Operation == "account_info" {
+			_, err := account.Decode(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			return err
+		}
+		if r.Operation == "devices" || r.Operation == "device_revoke" {
+			return account.ValidateDevices(body, expected.AccountScope, thumb)
+		}
+		if r.Operation == "trial_offer" {
+			return account.ValidateTrialOffer(body, expected.AccountScope, thumb)
+		}
+		if r.Operation == "trial_activate" {
+			return account.ValidateTrialReceipt(body, expected.AccountScope, thumb)
+		}
+		if r.Operation == "email_resend" || r.Operation == "email_password" {
+			_, err := account.DecodeReceipt(body, expected.AccountScope, thumb, r.Idempotency)
+			return err
+		}
+		if r.Operation == "password_change" {
+			return account.ValidatePasswordChange(body, expected.AccountScope, thumb, r.Idempotency)
+		}
+		if r.Operation == "checkout_link" || r.Operation == "checkout_resume" {
+			v, err := billing.DecodeCheckoutLink(body, now+int64(time.Since(created).Seconds()))
+			if err != nil {
+				return err
+			}
+			if r.Operation == "checkout_resume" && v.ID != r.CheckoutID {
+				return billing.ErrSnapshot
+			}
+			return nil
+		}
+		if r.Operation == "checkout_status" {
+			v, err := billing.DecodeCheckoutStatus(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			if err != nil {
+				return err
+			}
+			if v.ID != r.CheckoutID {
+				return billing.ErrSnapshot
+			}
+			return nil
+		}
+		if r.Operation == "billing_plans" {
+			_, err := billing.DecodeCatalog(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			return err
+		}
+		if r.Operation == "billing_quote" {
+			q, err := billing.DecodeQuote(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			if err != nil {
+				return err
+			}
+			target := ""
+			if q.Subscription != nil {
+				target = *q.Subscription
+			}
+			if q.PlanID != r.Plan || q.Method != r.PaymentMethod || q.Revision != r.CatalogRevision || target != r.Subscription {
+				return billing.ErrSnapshot
+			}
+			return nil
+		}
 		if r.Operation == "logout" {
 			return fetch.ValidateLogout(body)
+		}
+		if r.Operation == "subscription" {
+			_, err := subscription.Decode(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			return err
+		}
+		if r.Operation == "subscriptions" {
+			_, err := subscription.DecodeInventory(body, expected.AccountScope, thumb, now+int64(time.Since(created).Seconds()))
+			return err
+		}
+		if r.Operation == "subscription_link" {
+			return subscription.ValidateLink(body, expected.AccountScope, thumb, r.Subscription)
 		}
 		if r.Operation == "profile" {
 			req, _ := json.Marshal(map[string]any{"v": 2, "id": "mobile-verify", "op": "install_profile", "params": map[string]any{"envelope": json.RawMessage(body)}})
@@ -114,8 +225,14 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 			parse = fetch.ParseStagingTokens
 		} else if realm == "production" {
 			parse = fetch.ParseProductionTokens
+			if r.Operation == "guest_session" || r.Operation == "refresh" && profile.GuestVariant(expected.ProfileVariant) {
+				parse = fetch.ParseGuestTokens
+			}
 		}
-		_, e := parse(body, thumb, now+int64(time.Since(created).Seconds()))
+		validated, e := parse(body, thumb, now+int64(time.Since(created).Seconds()))
+		if e == nil && r.Operation == "register" && !validated.AccountOnly {
+			return errors.New("FETCH_RESPONSE_REJECTED")
+		}
 		return e
 	}}
 	if realm == "production" {
@@ -212,6 +329,14 @@ func ValidateProductionMobileTokens(raw []byte, thumb string, now int64) ([]byte
 		return nil, errors.New("SESSION_RESPONSE_REJECTED")
 	}
 	return json.Marshal(r)
+}
+
+func ValidateGuestMobileTokens(raw []byte, thumb string, now int64) ([]byte, error) {
+	tokens, err := fetch.ParseGuestTokens(raw, thumb, now)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(tokens)
 }
 func StoredProfileScope(raw, pinnedRoot []byte) ([]byte, error) {
 	root, e := trust.DecodeRoot(pinnedRoot)

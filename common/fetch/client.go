@@ -1,27 +1,51 @@
 package fetch
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"netode.local/netcore/common/envelope"
 	"netode.local/netcore/common/profile"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
 type Dial func(context.Context, profile.Endpoint, string) (net.Conn, error)
 type Attempt struct {
-	NodeID string `json:"node_id"`
-	EdgeID string `json:"edge_id"`
-	Code   string `json:"code"`
+	NodeID     string              `json:"node_id"`
+	EdgeID     string              `json:"edge_id"`
+	Code       string              `json:"code"`
+	Diagnostic *TransferDiagnostic `json:"diagnostic,omitempty"`
 }
+
+// Fixed labels and bounded counters only; never error text, targets or response data.
+type TransferDiagnostic struct {
+	Stage         string `json:"stage"`
+	Failure       string `json:"failure"`
+	HTTPStatus    int    `json:"http_status"`
+	BytesReceived int    `json:"bytes_received"`
+}
+
+const (
+	stageDial int32 = iota
+	stageTLS
+	stageHeaders
+	stageBody
+	stageHTTPStatus
+	stageResponsePolicy
+	stageComplete
+)
+
 type Result struct {
 	Code              string    `json:"code"`
 	Attempts          []Attempt `json:"attempts"`
@@ -44,12 +68,17 @@ type Client struct {
 	Validate   func([]byte, profile.Endpoint) error
 }
 
-// Sequential, bounded failover for reads only. No refresh or payment retries.
+// Sequential bounded failover for reads and explicitly idempotent public writes.
 func (c Client) Run(ctx context.Context, p Params) Result {
 	result := Result{Code: "FETCH_UNAVAILABLE", Attempts: []Attempt{}}
-	raw := []byte(`{"operation":` + strconv.Quote(p.Operation) + `,"bearer":` + strconv.Quote(p.Bearer) + `}`)
+	if p.Operation == "app_update_apk" {
+		result.Code = "FETCH_POLICY_REJECTED"
+		return result
+	}
+	raw, err := json.Marshal(p)
 	defer clear(raw)
-	if _, err := ParseParams(raw); err != nil || c.Dial == nil || c.Roots == nil || len(c.Nodes) < 1 || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 || c.Validate == nil {
+	direct := p.UsesPublicTransport() && c.MobileRealm == "production" && c.DirectDial != nil
+	if _, parseErr := ParseParams(raw); err != nil || parseErr != nil || (p.UsesPublicTransport() && !direct) || (len(c.Nodes) > 0 && c.Dial == nil) || c.Roots == nil || (!direct && len(c.Nodes) < 1) || len(c.Nodes) > 3 || len(c.Edges) < 1 || len(c.Edges) > 8 || c.Validate == nil {
 		result.Code = "FETCH_POLICY_REJECTED"
 		return result
 	}
@@ -65,12 +94,34 @@ func (c Client) Run(ctx context.Context, p Params) Result {
 			return result
 		}
 	}
+	if direct && ValidateMobileRealm("production", "api_health", c.Edges) != nil {
+		result.Code = "FETCH_POLICY_REJECTED"
+		return result
+	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	path := map[string]string{"health": "/api/m/v1/health", "profile": "/api/m/v1/profile", "lab_trace": "/cdn-cgi/trace"}[p.Operation]
+	// An anonymous profile denial is supported by deployed API versions. It proves
+	// protocol reachability only, never account access or database readiness.
+	path := map[string]string{"health": "/api/m/v1/health", "api_health": "/api/m/v1/profile", "profile": "/api/m/v1/profile", "lab_trace": "/cdn-cgi/trace"}[p.Operation]
+	if p.Operation == "registration_caps" {
+		path = "/api/m/v1/registration/capabilities"
+	}
+	if p.Operation == "app_update_manifest" {
+		path = "/api/m/v1/app/updates"
+	}
+	if p.Operation == "app_update_policy" {
+		path = "/api/m/v1/app/update-policy"
+	}
+	if writePath := p.publicWritePath(); writePath != "" {
+		path = writePath
+	}
 	// Limit the number of wire attempts as well as wall time.
 	count := 0
-	for _, node := range c.Nodes {
+	nodes := append([]profile.Endpoint(nil), c.Nodes...)
+	if direct {
+		nodes = append([]profile.Endpoint{{}}, nodes...)
+	}
+	for _, node := range nodes {
 		for addressIndex := 0; addressIndex < 4; addressIndex++ {
 			for _, edge := range c.Edges {
 				if addressIndex >= len(edge.Addresses) {
@@ -104,7 +155,7 @@ func (c Client) Run(ctx context.Context, p Params) Result {
 					result.Code = contextCode(ctx)
 					return result
 				}
-				result.Attempts = append(result.Attempts, Attempt{node.ID, edge.ID, code})
+				result.Attempts = append(result.Attempts, Attempt{NodeID: node.ID, EdgeID: edge.ID, Code: code})
 				if code == "OK" {
 					result.Code = code
 					result.Body = body
@@ -113,7 +164,8 @@ func (c Client) Run(ctx context.Context, p Params) Result {
 					result.HTTPStatus = status
 					return result
 				}
-				if status == 401 || status == 403 || status == 429 {
+				if (p.Operation != "api_health" && (status == 401 || status == 403)) || status == 429 ||
+					(p.publicWritePath() != "" && (status == 400 || status == 409)) {
 					result.Code = code
 					result.HTTPStatus = status
 					result.RetryAfter = retry
@@ -131,6 +183,9 @@ func contextCode(ctx context.Context) string {
 	return "FETCH_DEADLINE"
 }
 func (c Client) transport(ctx context.Context, node profile.Endpoint, edge Edge, ip string) *http.Transport {
+	return c.transportTracked(ctx, node, edge, ip, nil)
+}
+func (c Client) transportTracked(ctx context.Context, node profile.Endpoint, edge Edge, ip string, stage *atomic.Int32) *http.Transport {
 	transport := &http.Transport{
 		Proxy: nil, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 16 * 1024,
 		ForceAttemptHTTP2: false, TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
@@ -156,6 +211,9 @@ func (c Client) transport(ctx context.Context, node profile.Endpoint, edge Edge,
 		if deadline, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(deadline)
 		}
+		if stage != nil {
+			stage.Store(stageTLS)
+		}
 		secure := tls.Client(conn, &tls.Config{ServerName: edge.ServerName, RootCAs: c.Roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, VerifyConnection: func(state tls.ConnectionState) error {
 			if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
 				return ErrPolicy
@@ -173,25 +231,57 @@ func (c Client) transport(ctx context.Context, node profile.Endpoint, edge Edge,
 			_ = conn.Close()
 			return nil, err
 		}
+		if stage != nil {
+			stage.Store(stageHeaders)
+		}
 		return secure, nil
 	}
 	return transport
 }
 func (c Client) attempt(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string) ([]byte, int, int, string) {
-	transport := c.transport(ctx, node, edge, ip)
+	return c.attemptTracked(ctx, p, path, node, edge, ip, nil)
+}
+func (c Client) attemptTracked(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string, diagnostic *TransferDiagnostic) ([]byte, int, int, string) {
+	var stage atomic.Int32
+	httpStatus, received := 0, 0
+	var transportFailure error
+	defer func() {
+		if diagnostic != nil {
+			diagnostic.Stage = [...]string{"DIAL", "TLS", "HEADERS", "BODY", "HTTP_STATUS", "RESPONSE_POLICY", "COMPLETE"}[stage.Load()]
+			diagnostic.HTTPStatus = httpStatus
+			diagnostic.BytesReceived = received
+			diagnostic.Failure = transferFailure(transportFailure)
+		}
+	}()
+	transport := c.transportTracked(ctx, node, edge, ip, &stage)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+edge.ServerName+path, nil)
+	method := http.MethodGet
+	var bodyReader io.Reader
+	if p.Operation == "diagnostic_report" {
+		method = http.MethodPost
+		bodyReader = bytes.NewReader(p.Report)
+	} else if p.Operation == "anonymous_support" {
+		method = http.MethodPost
+		bodyReader = bytes.NewReader(p.Ticket)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "https://"+edge.ServerName+path, bodyReader)
 	if err != nil {
 		return nil, 0, 0, "FETCH_POLICY_REJECTED"
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
+	if p.publicWritePath() != "" {
+		req.GetBody = nil
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", p.Idempotency)
+	}
 	if p.Operation == "profile" {
 		req.Header.Set("Authorization", "Bearer "+p.Bearer)
 	}
 	response, err := client.Do(req)
 	if err != nil {
+		transportFailure = err
 		if ctx.Err() != nil {
 			return nil, 0, 0, contextCode(ctx)
 		}
@@ -199,7 +289,9 @@ func (c Client) attempt(ctx context.Context, p Params, path string, node profile
 	}
 	defer response.Body.Close()
 	status := response.StatusCode
-	if status != 200 {
+	httpStatus = status
+	if (p.Operation == "api_health" && status != http.StatusUnauthorized) || (p.Operation != "api_health" && status != http.StatusOK) {
+		stage.Store(stageHTTPStatus)
 		code := "FETCH_HTTP_FAILED"
 		switch {
 		case status == 401:
@@ -224,21 +316,39 @@ func (c Client) attempt(ctx context.Context, p Params, path string, node profile
 		}
 		return nil, status, retry, code
 	}
+	if p.UsesPublicTransport() {
+		media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+		if err != nil || media != "application/json" {
+			return nil, status, 0, "FETCH_RESPONSE_REJECTED"
+		}
+	}
 	limit := int64(envelope.MaxEnvelopeBytes)
-	if p.Operation != "profile" {
+	if p.Operation != "profile" && p.Operation != "metadata" && p.Operation != "app_update_manifest" && p.Operation != "app_update_policy" {
 		limit = 4096
 	}
+	if p.Operation == "server_probe" {
+		limit = ProbeSize
+	}
 	if response.Header.Get("Content-Encoding") != "" && response.Header.Get("Content-Encoding") != "identity" || response.ContentLength > limit {
+		stage.Store(stageResponsePolicy)
 		return nil, status, 0, "FETCH_SIZE_REJECTED"
 	}
+	stage.Store(stageBody)
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	received = len(body)
 	if err != nil {
+		transportFailure = err
 		clear(body)
+		if ctx.Err() != nil {
+			return nil, status, 0, contextCode(ctx)
+		}
 		return nil, status, 0, "FETCH_TRANSPORT_FAILED"
 	}
 	if int64(len(body)) > limit {
 		clear(body)
+		stage.Store(stageResponsePolicy)
 		return nil, status, 0, "FETCH_SIZE_REJECTED"
 	}
+	stage.Store(stageComplete)
 	return body, status, 0, "OK"
 }

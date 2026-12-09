@@ -6,6 +6,15 @@ repository; the public hosting URL must be configured before distribution (D19).
 
 `common/` and `api/` are authored by Netode and must not import engine packages.
 `bind/native.go` is the Android sing-box binding, pinned to 1.13.13.
+The default Go graph replaces sing-tun with the reviewed local v0.8.10 source
+in `upstream/sing-tun`, including the close mutex and half-close fixes.
+`patches/sing-tun-source.json` inventories every dependency file and retains
+upstream module checksums; the original module cache is not patched.
+The generated Android AAR has a source-input receipt. Gradle rejects a missing,
+changed or stale AAR even when invoked directly or with `-SkipNative`.
+Rebuild it with `scripts/build-native.ps1` from the parent Android project.
+Python 3 is required; its executable can be supplied using `-Python` in both
+`build-native.ps1` and `build-android.ps1`.
 Android source and linked binaries are distributed under GPL-3.0-or-later.
 The owner retains the ability to license original engine-independent code for
 other platform builds. Third-party code retains its original license.

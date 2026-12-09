@@ -3,6 +3,7 @@ package fetch_test
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,10 @@ func TestDirectProductionLoginNonceAndNodeFallback(t *testing.T) {
 		t.Run(map[bool]string{false: "cold", true: "node-fallback"}[fallback], func(t *testing.T) {
 			var hits, proofs, directs, tunnels atomic.Int32
 			s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+				var credentials map[string]string
+				if json.NewDecoder(r.Body).Decode(&credentials) != nil || len(credentials) != 2 || credentials["email"] != "test@example.org" || credentials["password"] != "test-password" {
+					t.Error("automatic login must omit subscription ID on every path/nonce retry")
+				}
 				hit := hits.Add(1)
 				offset := int32(0)
 				if fallback {
@@ -61,7 +66,7 @@ func TestDirectProductionLoginNonceAndNodeFallback(t *testing.T) {
 					return dial(ctx, target)
 				}
 			}
-			r := client.RunMobile(context.Background(), fetch.MobileRequest{Operation: "password_login", Email: "test@example.org", Password: "test-password", Subscription: "1", Idempotency: "abcdefghijklmnop"}, func(_, _, _, nonce string) (string, error) {
+			r := client.RunMobile(context.Background(), fetch.MobileRequest{Operation: "password_login", Email: "test@example.org", Password: "test-password", Idempotency: "abcdefghijklmnop"}, func(_, _, _, nonce string) (string, error) {
 				call := proofs.Add(1)
 				if call == 2 && !fallback || call == 3 && fallback {
 					if nonce != "abcdefghijklmnop" {

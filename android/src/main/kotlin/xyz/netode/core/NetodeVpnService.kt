@@ -15,16 +15,26 @@ import xyz.netode.libbox.SetupOptions
 import xyz.netode.libbox.SystemProxyStatus
 import xyz.netode.netapi.Netapi
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+
+internal data class TunConfiguration(val mtu: Int, val addresses: List<Pair<String, Int>>, val dns: String)
 
 class NetodeVpnService : VpnService() {
     companion object {
         const val START_LAB = "xyz.netode.core.START_LAB"
         const val START_SAVED = "xyz.netode.core.START_SAVED"
+        internal const val START_QUICK = "xyz.netode.core.START_QUICK"
+        internal const val SWITCH_FROM = "switch_from"
+        internal const val START_CLASSIC = "xyz.netode.core.START_CLASSIC"
+        private const val APPLY_ROUTING = "xyz.netode.core.APPLY_ROUTING"
         internal const val RESTORE_SAVED = "xyz.netode.core.RESTORE_SAVED"
         const val ENDPOINT = "endpoint_id"
         const val STOP = "xyz.netode.core.STOP"
@@ -39,15 +49,43 @@ class NetodeVpnService : VpnService() {
     private val generation = AtomicLong()
     private val main = Handler(Looper.getMainLooper())
     private var engine: CommandServer? = null
-    private var platform: AndroidPlatform? = null
+    @Volatile private var platform: AndroidPlatform? = null
     @Volatile internal var tun: ParcelFileDescriptor? = null
+        private set
+    @Volatile private var tunConfiguration: TunConfiguration? = null
+    @Volatile internal var tunInstance: String? = null
+        private set
     internal var dnsServer = "1.1.1.1"
     private var retryAttempt = 0
     @Volatile private var recoveryAllowed = false
+    @Volatile internal var appRoutingSnapshot: CoreAppRouting.Snapshot? = null
+    @Volatile internal var destinationRulesSnapshot: CoreDestinationRules.Snapshot? = null
+        private set
+    private var cloudRulesSnapshot: ByteArray = byteArrayOf()
+    @Volatile private var networkSettingsSnapshot: CoreNetworkSettings.Snapshot? = null
+
+    private data class ConnectionSettings(
+        val apps: CoreAppRouting.Snapshot,
+        val destinations: CoreDestinationRules.Snapshot,
+        val network: CoreNetworkSettings.Snapshot,
+    )
+
+    private fun connectionSettings(): ConnectionSettings {
+        val (apps, destinations) = CoreDestinationRules.connectionSnapshot(this)
+        return ConnectionSettings(apps, destinations, CoreNetworkSettings.snapshot(this))
+    }
+
+    internal fun activeNetworkSettings(): Pair<Long, Int>? {
+        val revision = networkSettingsSnapshot?.revision ?: return null
+        val mtu = tunConfiguration?.mtu ?: return null
+        return (revision to mtu).takeIf { CoreStatus.phase == "CONNECTED" }
+    }
 
     override fun onCreate() {
         super.onCreate()
         CoreRuntime.initialize(this)
+        CoreClassicImport.initialize(this)
+        CoreMaintenance.schedule(this)
         synchronized(CoreStatus) { CoreStatus.activeService = this }
     }
 
@@ -55,7 +93,39 @@ class NetodeVpnService : VpnService() {
         try { worker.execute(block) } catch (_: RejectedExecutionException) { }
     }
 
+    internal fun installTun(descriptor: ParcelFileDescriptor, config: TunConfiguration) {
+        tunConfiguration = config
+        if (BuildConfig.DEBUG) tunInstance = UUID.randomUUID().toString()
+        tun = descriptor
+    }
+
+    internal fun reuseTun(config: TunConfiguration): Int {
+        val descriptor = tun
+        check(protectionStatus().optBoolean("lockdown_enabled") && prepare(this) == null) {
+            "VPN protection changed before attaching the retained TUN"
+        }
+        check(descriptor != null && descriptor.fileDescriptor.valid() && tunConfiguration == config) {
+            "Retained TUN is unavailable or incompatible"
+        }
+        return descriptor.fd
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val quickStart = intent?.action == START_QUICK
+        if (quickStart && CoreStatus.phase !in setOf("STOPPED", "FAILED")) return START_STICKY
+        val applyingRouting=intent?.action==APPLY_ROUTING
+        val pendingRouting = if (applyingRouting) {
+            if (CoreStatus.activeService !== this || CoreStatus.phase != "CONNECTED" || !CoreStatus.savedProfileActive ||
+                generation.get() != intent!!.getLongExtra("routing_ticket", -1) ||
+                !protectionStatus().optBoolean("lockdown_enabled")) return START_STICKY
+            val snapshot = runCatching { connectionSettings() }.getOrNull() ?: return START_STICKY
+            val expectedDestination = intent.getLongExtra("destination_revision", -1)
+            val expectedNetwork = intent.getLongExtra("network_revision", -1)
+            if (snapshot.apps.policy.revision != intent.getLongExtra("routing_revision", -1) ||
+                (expectedDestination != -1L && snapshot.destinations.revision != expectedDestination) ||
+                (expectedNetwork != -1L && snapshot.network.revision != expectedNetwork)) return START_STICKY
+            snapshot
+        } else null
         val guardedRestore = intent?.action == RESTORE_SAVED
         if (guardedRestore && (CoreStatus.phase == "STOPPING" ||
                 (CoreStatus.phase == "FAILED" && !recoveryAllowed))) {
@@ -64,13 +134,26 @@ class NetodeVpnService : VpnService() {
             return START_NOT_STICKY
         }
         // An initial guardian bind or rebind must not reload a live/retrying engine.
-        if (guardedRestore && recoveryAllowed) return START_STICKY
-        val restoring = guardedRestore || intent == null || intent.action == SERVICE_INTERFACE || intent.action == null
-        val saved = intent?.action == START_SAVED || restoring
-        if ((intent?.action == START_LAB && BuildConfig.DEBUG) || saved) {
-            val endpoint = if (intent?.action == START_SAVED) intent.getStringExtra(ENDPOINT) else null
-            val profile = if (saved) byteArrayOf() else intent?.getByteArrayExtra(PROFILE)
-            if (profile == null || (!saved && profile.size !in 1..4096) ||
+        if (guardedRestore && recoveryAllowed) {
+            VpnNotification.update(this,ConnectionNotificationState.fromCorePhase(CoreStatus.phase))
+            return START_STICKY
+        }
+        val restoring = quickStart || guardedRestore || intent == null || intent.action == SERVICE_INTERFACE || intent.action == null
+        val saved = intent?.action == START_SAVED || applyingRouting || restoring
+        val classic = intent?.action == START_CLASSIC
+        if ((intent?.action == START_LAB && BuildConfig.DEBUG) || saved || classic) {
+            if (CoreSession.logoutInProgress) {
+                // A queued start must not replace the tunnel that logout is closing.
+                if (CoreStatus.phase in setOf("STOPPED", "FAILED")) stopSelfResult(startId)
+                return START_NOT_STICKY
+            }
+            val endpoint = if(applyingRouting) CoreStatus.endpointID else if (intent?.action == START_SAVED) intent.getStringExtra(ENDPOINT) else null
+            val switchFrom = intent?.takeIf { it.action == START_SAVED }?.getStringExtra(SWITCH_FROM)
+            if (switchFrom != null && (CoreStatus.activeService !== this || CoreStatus.phase != "CONNECTED" ||
+                    !CoreStatus.savedProfileActive || CoreStatus.endpointID != switchFrom || endpoint == switchFrom ||
+                    !protectionStatus().optBoolean("lockdown_enabled"))) return START_STICKY
+            val profile = if (saved || classic) byteArrayOf() else intent?.getByteArrayExtra(PROFILE)
+            if (profile == null || (!saved && !classic && profile.size !in 1..4096) ||
                 (intent?.action == START_SAVED && (endpoint.isNullOrEmpty() || endpoint.length > 64)) || prepare(this) != null ||
                 (saved && !CoreRuntime.configured())) {
                 CoreStatus.error = "NO_PROFILE_OR_CONSENT"
@@ -78,7 +161,7 @@ class NetodeVpnService : VpnService() {
                 stopSelf(startId)
                 return START_NOT_STICKY
             }
-            VpnNotification.show(this)
+            VpnNotification.show(this,ConnectionNotificationState.STARTING)
             main.removeCallbacksAndMessages(null)
             retryAttempt = 0
             recoveryAllowed = saved
@@ -86,52 +169,129 @@ class NetodeVpnService : VpnService() {
             filesDir.resolve("lab/engine-error.json").delete()
             val ticket = generation.incrementAndGet()
             CoreStatus.error = null
+            CoreStatus.vpnPermissionRevoked = false
             CoreStatus.phase = "STARTING"
             CoreStatus.savedStartPending = saved
             val nodeDns = !saved && intent?.getBooleanExtra(TEST_DNS, false) == true
-            val diagnostics = !saved && intent?.getBooleanExtra(TEST_DIAGNOSTICS, false) == true
-            val systemStart = intent != null && (intent.action == SERVICE_INTERFACE || intent.action == null)
-            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint, restoring, systemStart, guardedRestore) }
+            val diagnostics = BuildConfig.DEBUG && ((!saved && !classic && intent?.getBooleanExtra(TEST_DIAGNOSTICS, false) == true) ||
+                (saved && filesDir.resolve("lab/counters.enabled").isFile))
+            val selectSavedEndpoint = quickStart || (intent != null && (intent.action == SERVICE_INTERFACE || intent.action == null))
+            val revision = if (classic) intent?.getStringExtra("revision") else null
+            val index = if (classic) intent?.getIntExtra("index", -1) ?: -1 else -1
+            worker.execute { startEngine(profile, ticket, nodeDns, diagnostics, endpoint, restoring, selectSavedEndpoint, guardedRestore, applyingRouting,
+                classicConfig = if (classic) ({ CoreClassicImport.config(checkNotNull(revision), index) }) else null,
+                switchFrom = switchFrom, pendingRouting = pendingRouting) }
             return if (saved) START_STICKY else START_NOT_STICKY
         } else if (intent?.action == STOP) {
-            val ticket = generation.incrementAndGet()
-            recoveryAllowed = false
-            stopRecoveryService()
-            main.removeCallbacksAndMessages(null)
-            CoreStatus.phase = "STOPPING"
-            CoreStatus.savedStartPending = false
-            worker.execute {
-                try { CoreRuntime.disableRecovery() } catch (_: Exception) { CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE" }
-                closeEngine()
-                if (generation.get() == ticket) CoreStatus.phase = "STOPPED"
-                main.post {
-                    if (generation.get() == ticket) {
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelfResult(startId)
-                    }
-                }
-            }
+            stopTunnel(startId)
         }
         return START_NOT_STICKY
     }
 
+    @androidx.annotation.MainThread
+    internal fun stopTunnel(startId: Int? = null) {
+        CoreServers.cancelAll()
+        val ticket = generation.incrementAndGet()
+        recoveryAllowed = false
+        stopRecoveryService()
+        main.removeCallbacksAndMessages(null)
+        CoreStatus.phase = "STOPPING"
+        VpnNotification.update(this,ConnectionNotificationState.STOPPING)
+        CoreStatus.savedStartPending = false
+        worker.execute {
+            try { CoreRuntime.disableRecovery() } catch (_: Exception) { CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE" }
+            closeEngine()
+            if (generation.get() == ticket) CoreStatus.phase = "STOPPED"
+            main.post {
+                if (generation.get() == ticket) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    if (startId == null) stopSelf() else stopSelfResult(startId)
+                }
+            }
+        }
+    }
+
     private fun startEngine(profile: ByteArray, ticket: Long, nodeDns: Boolean, diagnostics: Boolean,
-        savedEndpoint: String? = null, restoring: Boolean = false, systemStart: Boolean = false,
-        requireRecoveryIntent: Boolean = false) {
+        savedEndpoint: String? = null, restoring: Boolean = false, selectSavedEndpoint: Boolean = false,
+        requireRecoveryIntent: Boolean = false, requireLockdown: Boolean = false, classicConfig: (() -> String)? = null,
+        switchFrom: String? = null, pendingRouting: ConnectionSettings? = null) {
         if (generation.get() != ticket) { profile.fill(0); return }
+        // The main-thread request may have waited behind an older engine job.
+        // Recheck protection before closing the still-working tunnel.
+        if(requireLockdown&&!protectionStatus().optBoolean("lockdown_enabled")) {
+            if(generation.get()==ticket&&CoreStatus.activeService===this) {
+                CoreStatus.error="APP_ROUTING_REQUIRES_LOCKDOWN"
+                CoreStatus.savedStartPending=false;CoreStatus.phase="CONNECTED"
+                VpnNotification.update(this,ConnectionNotificationState.RUNNING)
+                main.post {if(generation.get()==ticket&&recoveryAllowed) {armRecoveryService();monitorCache(ticket)}}
+            }
+            profile.fill(0);return
+        }
         var stage = "COMPOSE"
         var endpoint = savedEndpoint
+        var oldEngineRetired = false
+        var pendingPlatform: AndroidPlatform? = null
+        val previousPhysical = platform?.selectedNetwork()
         try {
-            closeEngine()
+            if (switchFrom == null) {
+                closeEngine()
+                stage="APP_ROUTING"
+                val settings = pendingRouting ?: connectionSettings()
+                appRoutingSnapshot = settings.apps
+                destinationRulesSnapshot = settings.destinations
+                networkSettingsSnapshot = settings.network
+            } else {
+                check(CoreStatus.activeService === this && CoreStatus.endpointID == switchFrom &&
+                    CoreStatus.savedProfileActive && tun != null && engine != null) { "SERVER_NETWORK_CHANGED" }
+                check(protectionStatus().optBoolean("lockdown_enabled") && prepare(this) == null) {
+                    "SWITCH_REQUIRES_LOCKDOWN"
+                }
+            }
+            stage="COMPOSE"
             if (restoring) endpoint = CoreRuntime.recoveryEndpoint(!requireRecoveryIntent &&
-                (systemStart || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn)))
+                (selectSavedEndpoint || (Build.VERSION.SDK_INT >= 29 && isAlwaysOn)))
+            val importedConfig = classicConfig?.invoke()
             if (endpoint == null) CoreRuntime.disableRecovery()
-            var config = if (endpoint != null) CoreRuntime.prepareStart(endpoint!!) { generation.get() != ticket }.first else Netapi.composeLabProfile(profile)
-            if (generation.get() != ticket) { closeEngine(); return }
+            val preview = switchFrom?.let { CoreRuntime.previewStart(checkNotNull(endpoint)) }
+            val baseConfig = preview ?: importedConfig ?: if (endpoint != null)
+                CoreRuntime.prepareStart(endpoint!!) { generation.get() != ticket }.first else Netapi.composeLabProfile(profile)
+            if (generation.get() != ticket) {
+                if (switchFrom == null) closeEngine()
+                return
+            }
+            stage = "DESTINATION_ROUTING"
+            val mode = checkNotNull(appRoutingSnapshot).policy.mode
+            if (switchFrom == null && endpoint != null && mode == "except") {
+                cloudRulesSnapshot = CoreRuntime.selectedRoutingPreset()
+            }
+            val networkSettings = checkNotNull(networkSettingsSnapshot)
+            fun configureNetwork(lan: String = ""): String {
+                val rules = checkNotNull(destinationRulesSnapshot).rules.toByteArray(Charsets.UTF_8)
+                val routed = try {
+                    if (endpoint != null || importedConfig != null || lan.isNotEmpty()) {
+                        Netapi.applyTunnelNetwork(baseConfig, rules, mode == "strict", cloudRulesSnapshot, lan)
+                    } else {
+                        Netapi.applyDestinationRulesWithPreset(baseConfig, rules, mode == "strict", cloudRulesSnapshot)
+                    }
+                } finally { rules.fill(0) }
+                if (networkSettings.mtu == 0 && !(BuildConfig.DEBUG && diagnostics)) return routed
+                val parsed = JSONObject(routed)
+                if (networkSettings.mtu != 0) {
+                    val inbound = parsed.getJSONArray("inbounds").getJSONObject(0)
+                    check(inbound.getString("type") == "tun")
+                    inbound.put("mtu", networkSettings.mtu)
+                }
+                if (BuildConfig.DEBUG && diagnostics) parsed.put("log", JSONObject().put("level", "error"))
+                return parsed.toString()
+            }
+            var config = configureNetwork()
             val counters = ConcurrentHashMap<String, AtomicInteger>()
-            CoreStatus.diagnostics = counters
-            if (BuildConfig.DEBUG && diagnostics) {
-                config = JSONObject(config).put("log", JSONObject().put("level", "error")).toString()
+            val errorDetails=ConcurrentHashMap<EngineErrorDetails.Code,AtomicInteger>()
+            val networkDiagnostics=if(BuildConfig.DEBUG&&diagnostics) NetworkDiagnostics() else null
+            if (switchFrom == null) {
+                CoreStatus.diagnostics = counters
+                CoreStatus.errorDetails = errorDetails
+                CoreStatus.networkDiagnostics = networkDiagnostics
             }
             dnsServer = if (nodeDns) JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server") else "1.1.1.1"
             val base = filesDir.resolve("core").apply { mkdirs() }
@@ -145,7 +305,7 @@ class NetodeVpnService : VpnService() {
                 logMaxLines = 0
             }
             stage = "SETUP"
-            Libbox.setup(setup)
+            if (switchFrom == null) Libbox.setup(setup)
             stage = "VALIDATE"
             Libbox.checkConfig(config)
             // Protect the UID while waiting for a physical network as well.
@@ -153,11 +313,38 @@ class NetodeVpnService : VpnService() {
             if (endpoint != null) main.post { if (generation.get() == ticket && recoveryAllowed) {
                 armRecoveryService()
             } }
-            val p = AndroidPlatform(this)
-            platform = p
+            val p = AndroidPlatform(this, networkDiagnostics, reuseTun = switchFrom != null)
+            if (switchFrom == null) platform = p else pendingPlatform = p
             stage = "PREPARE_NETWORK"
-            p.prepareNetwork { generation.get() != ticket }
-            if (generation.get() != ticket) { closeEngine(); return }
+            val allowLan = networkSettings.allowLan && mode != "strict"
+            p.prepareNetwork(previousPhysical, preferDefault = allowLan) { generation.get() != ticket }
+            if (generation.get() != ticket) {
+                if (switchFrom == null) closeEngine()
+                return
+            }
+            if (allowLan) {
+                val lan = p.lanPrefixes()
+                if (lan.isNotEmpty()) {
+                    stage = "VALIDATE"
+                    config = configureNetwork(lan)
+                    Libbox.checkConfig(config)
+                }
+            }
+            if (switchFrom != null) {
+                stage = "SWITCH_VALIDATE"
+                check(CoreRuntime.previewStart(checkNotNull(endpoint)) == preview) { "SERVER_PROFILE_CHANGED" }
+                if (generation.get() != ticket) return
+                check(protectionStatus().optBoolean("lockdown_enabled") && prepare(this) == null) {
+                    "SWITCH_REQUIRES_LOCKDOWN"
+                }
+                oldEngineRetired = true
+                closeEngine(keepTun = true)
+                platform = p
+                pendingPlatform = null
+                CoreStatus.diagnostics = counters
+                CoreStatus.errorDetails = errorDetails
+                CoreStatus.networkDiagnostics = networkDiagnostics
+            }
             val handler = object : CommandServerHandler {
                 override fun serviceStop() { requestStop() }
                 override fun serviceReload() { throw IOException("Reload unavailable in lab") }
@@ -180,6 +367,9 @@ class NetodeVpnService : VpnService() {
                         else -> "OTHER"
                     }
                     counters.computeIfAbsent(code) { AtomicInteger() }.incrementAndGet()
+                    for(detail in EngineErrorDetails.classify(text)) {
+                        errorDetails.computeIfAbsent(detail) {AtomicInteger()}.incrementAndGet()
+                    }
                 }
             }
             stage = "CREATE_ENGINE"
@@ -187,6 +377,12 @@ class NetodeVpnService : VpnService() {
             // CommandServer.start() opens a gRPC listener. Never call it.
             stage = "START_ENGINE"
             engine!!.startOrReloadService(config, OverrideOptions())
+            if (switchFrom != null && generation.get() == ticket) {
+                stage = "SWITCH_COMMIT"
+                CoreRuntime.prepareStart(checkNotNull(endpoint), expectedConfig = checkNotNull(preview)) {
+                    generation.get() != ticket
+                }
+            }
             if (generation.get() != ticket) {
                 closeEngine()
                 return
@@ -194,8 +390,10 @@ class NetodeVpnService : VpnService() {
             CoreStatus.error = null
             CoreStatus.nodeAddress = JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
             CoreStatus.savedProfileActive = endpoint != null
+            CoreStatus.endpointID=endpoint
             CoreStatus.savedStartPending = false
             CoreStatus.phase = "CONNECTED"
+            VpnNotification.update(this,ConnectionNotificationState.RUNNING)
             main.post { if (generation.get() == ticket && endpoint != null) {
                 retryAttempt = 0
                 armRecoveryService()
@@ -203,19 +401,34 @@ class NetodeVpnService : VpnService() {
             } }
         } catch (failure: Exception) {
             recordStartFailure(stage, failure, profile)
+            if (switchFrom != null && !oldEngineRetired && engine != null && tun != null) {
+                if (generation.get() == ticket && CoreStatus.activeService === this &&
+                    CoreStatus.endpointID == switchFrom) {
+                    CoreStatus.error = "SERVER_SWITCH_FAILED_$stage"
+                    CoreStatus.savedStartPending = false
+                    CoreStatus.phase = "CONNECTED"
+                    VpnNotification.update(this, ConnectionNotificationState.RUNNING)
+                    main.post { if (generation.get() == ticket && recoveryAllowed) monitorCache(ticket) }
+                }
+                return
+            }
             closeEngine()
             if (generation.get() == ticket) {
                 CoreStatus.savedStartPending = false
                 CoreStatus.phase = "FAILED"
                 CoreStatus.error = if ((savedEndpoint != null || restoring) && stage == "COMPOSE")
                     "SAVED_START_FAILED_${CoreRuntime.failureCode(failure)}" else "ENGINE_START_FAILED_$stage"
+                VpnNotification.update(this,if(recoveryAllowed&&endpoint!=null&&RecoveryPolicy.retryable(stage))
+                    ConnectionNotificationState.RETRYING else ConnectionNotificationState.FAILED)
+                val retryEndpoint = switchFrom ?: endpoint
                 main.post { if (generation.get() == ticket) {
-                    if (recoveryAllowed && endpoint != null && RecoveryPolicy.retryable(stage)) {
+                    if (recoveryAllowed && retryEndpoint != null && RecoveryPolicy.retryable(stage)) {
                         val delay = RecoveryPolicy.delayMillis(retryAttempt)
                         retryAttempt = (retryAttempt + 1).coerceAtMost(4)
                         main.postDelayed({ if (generation.get() == ticket && recoveryAllowed) {
                             CoreStatus.phase = "STARTING"; CoreStatus.savedStartPending = true
-                            onWorker { startEngine(byteArrayOf(), ticket, false, false, endpoint) }
+                            VpnNotification.update(this,ConnectionNotificationState.STARTING)
+                            onWorker { startEngine(byteArrayOf(), ticket, false, false, retryEndpoint) }
                         } }, delay)
                     } else {
                         recoveryAllowed = false
@@ -226,6 +439,7 @@ class NetodeVpnService : VpnService() {
                 } }
             }
         } finally {
+            pendingPlatform?.close()
             profile.fill(0)
         }
     }
@@ -233,7 +447,10 @@ class NetodeVpnService : VpnService() {
     private fun monitorCache(ticket: Long) {
         main.postDelayed({ if (generation.get() == ticket && recoveryAllowed) {
             onWorker {
-                try { CoreRuntime.profileStatus() }
+                try {
+                    val profile=CoreRuntime.profileStatus().getJSONArray("endpoint_ids")
+                    check((0 until profile.length()).any {profile.getString(it)==CoreStatus.endpointID}) {"NO_SAVED_PROFILE"}
+                }
                 catch (failure: Exception) {
                     main.post { if (generation.get() == ticket) {
                         CoreStatus.error = "SAVED_PROFILE_INVALID_${CoreRuntime.failureCode(failure)}"
@@ -246,10 +463,14 @@ class NetodeVpnService : VpnService() {
         } }, 30_000L)
     }
 
+    internal fun systemOwnsConnection(): Boolean = Build.VERSION.SDK_INT >= 29 && (isAlwaysOn || isLockdownEnabled)
+
     internal fun protectionStatus(): JSONObject = JSONObject()
         .put("always_on_enabled", Build.VERSION.SDK_INT >= 29 && isAlwaysOn)
         .put("lockdown_enabled", Build.VERSION.SDK_INT >= 29 && isLockdownEnabled)
         .put("system_protection_known", Build.VERSION.SDK_INT >= 29)
+
+    internal fun physicalNetwork(): android.net.Network? = platform?.selectedNetwork()
 
     internal fun cancelRecovery() {
         generation.incrementAndGet()
@@ -285,23 +506,76 @@ class NetodeVpnService : VpnService() {
         } catch (_: Exception) { }
     }
 
-    private fun closeEngine() {
+    private fun closeEngine(keepTun: Boolean = false) {
         val closing = engine
         engine = null
-        try { closing?.closeService() } catch (_: Exception) { }
-        try { closing?.close() } catch (_: Exception) { }
-        platform?.close()
-        platform = null
-        try { tun?.close() } catch (_: IOException) { }
-        tun = null
+        try {
+            if (keepTun) {
+                try { closing?.closeService() } finally { closing?.close() }
+            } else {
+                try { closing?.closeService() } catch (_: Exception) { }
+                try { closing?.close() } catch (_: Exception) { }
+            }
+        } finally {
+            try { platform?.close() } finally {
+                platform = null
+                if (!keepTun) {
+                    try { tun?.close() } catch (_: IOException) { }
+                    tun = null
+                    tunConfiguration = null
+                    tunInstance = null
+                    appRoutingSnapshot = null
+                    destinationRulesSnapshot = null
+                    networkSettingsSnapshot = null
+                    cloudRulesSnapshot.fill(0)
+                    cloudRulesSnapshot = byteArrayOf()
+                }
+            }
+        }
         synchronized(CoreStatus) {
             if (CoreStatus.activeService == null || CoreStatus.activeService === this) {
+                CoreStatus.endpointID=null
                 CoreStatus.nodeAddress = null; CoreStatus.savedProfileActive = false
             }
         }
     }
 
     private fun stopRecoveryService() { stopService(Intent(this, VpnRecoveryService::class.java)) }
+
+    internal fun reloadAppRouting(revision: Long, destinationRevision: Long = -1, networkRevision: Long = -1) {
+        val ticket=generation.get()
+        startForegroundService(Intent(this,NetodeVpnService::class.java).setAction(APPLY_ROUTING)
+            .putExtra("routing_revision",revision).putExtra("routing_ticket",ticket)
+            .putExtra("destination_revision",destinationRevision).putExtra("network_revision",networkRevision))
+    }
+
+    internal fun debugResetNetwork(): String {
+        if(!BuildConfig.DEBUG) return "UNSUPPORTED_OPERATION"
+        if(CoreStatus.activeService!==this||CoreStatus.phase!="CONNECTED") return "RESET_NOT_CONNECTED"
+        val ticket=generation.get()
+        val task=FutureTask {
+            // Kotlin may emit a synthetic lambda even when its caller is folded out.
+            if(!BuildConfig.DEBUG) return@FutureTask "UNSUPPORTED_OPERATION"
+            // Run on the engine owner, after any queued start/close. A delayed request
+            // must never reset a replacement engine or act after protection was revoked.
+            when {
+                generation.get()!=ticket||CoreStatus.activeService!==this||CoreStatus.phase!="CONNECTED" -> "RESET_STALE_ENGINE"
+                !filesDir.resolve("lab/counters.enabled").isFile||CoreStatus.networkDiagnostics==null -> "RESET_DIAGNOSTICS_REQUIRED"
+                !protectionStatus().optBoolean("lockdown_enabled") -> "RESET_LOCKDOWN_REQUIRED"
+                engine==null -> "RESET_NOT_CONNECTED"
+                else -> {engine!!.resetNetwork();"NETWORK_RESET_COMPLETED"}
+            }
+        }
+        worker.execute(task)
+        return try {task.get(5,TimeUnit.SECONDS)}
+        catch(_: TimeoutException) {
+            // Cancels an unstarted task; a native call already executing cannot be
+            // interrupted safely. Never report that case as a completed reset.
+            task.cancel(false);"RESET_TIMEOUT_INDETERMINATE"
+        } catch(_: InterruptedException) {
+            task.cancel(false);Thread.currentThread().interrupt();"RESET_INTERRUPTED_INDETERMINATE"
+        } catch(_: Exception) {"RESET_FAILED"}
+    }
 
     private fun armRecoveryService() {
         try { startForegroundService(Intent(this, VpnRecoveryService::class.java)) }
@@ -314,6 +588,7 @@ class NetodeVpnService : VpnService() {
         CoreFetch.cancelAll()
         CoreSession.cancelAll()
         cancelRecovery()
+        CoreStatus.vpnPermissionRevoked = true
         onWorker { try { CoreRuntime.disableRecovery() } catch (_: Exception) {
             CoreStatus.error = "RECOVERY_STOP_STATE_UNAVAILABLE"
         } }

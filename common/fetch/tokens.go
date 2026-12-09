@@ -4,18 +4,22 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"netode.local/netcore/common/envelope"
+	"netode.local/netcore/common/profile"
 	"strings"
 )
 
 // Tokens are accepted ONLY as a response from verified, root-authorized TLS.
 // Client-side JWT syntax/scope checks are not issuer-signature authorization.
 type Tokens struct {
-	Access  string `json:"access"`
-	Refresh string `json:"refresh"`
-	Account string `json:"account"`
-	Session string `json:"session"`
-	Thumb   string `json:"thumb"`
-	Expires int64  `json:"expires"`
+	Access         string `json:"access"`
+	Refresh        string `json:"refresh"`
+	Account        string `json:"account"`
+	Session        string `json:"session"`
+	Thumb          string `json:"thumb"`
+	Expires        int64  `json:"expires"`
+	AccountOnly    bool   `json:"account_only,omitempty"`
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	Guest          bool   `json:"guest,omitempty"`
 }
 
 func ValidateLogout(raw []byte) error {
@@ -39,7 +43,19 @@ func ParseStagingTokens(raw []byte, thumb string, now int64) (Tokens, error) {
 }
 
 func ParseProductionTokens(raw []byte, thumb string, now int64) (Tokens, error) {
-	return parseTokens(raw, thumb, now, "mobile-session-v1", "urn:netode:mobile-api", "netode-mobile-profile")
+	tokens, err := parseTokens(raw, thumb, now, "mobile-session-v1", "urn:netode:mobile-api", "netode-mobile-profile")
+	if err == nil && tokens.Guest {
+		return Tokens{}, ErrPolicy
+	}
+	return tokens, err
+}
+
+func ParseGuestTokens(raw []byte, thumb string, now int64) (Tokens, error) {
+	tokens, err := parseTokens(raw, thumb, now, "mobile-session-v1", "urn:netode:mobile-api", "netode-mobile-profile")
+	if err == nil && !tokens.Guest {
+		return Tokens{}, ErrPolicy
+	}
+	return tokens, err
 }
 
 func parseTokens(raw []byte, thumb string, now int64, kid, issuer, audience string) (Tokens, error) {
@@ -94,11 +110,20 @@ func parseTokens(raw []byte, thumb string, now int64, kid, issuer, audience stri
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(p, &fields)
-	if envelope.ExactMembers(fields["cnf"], "jkt") != nil || claims.Iss != issuer || claims.Aud != audience || claims.Scope != "profile:read" || !identifier(claims.Sub) || len(claims.SID) != 43 || claims.CNF.JKT != thumb || claims.IAT > now+5 || claims.IAT < now-900 || claims.Exp <= now || claims.Exp > claims.IAT+900 || claims.Exp-claims.IAT != r.Expires {
+	accountOnly := issuer == "urn:netode:mobile-api" && claims.Scope == "account:read"
+	selected := ""
+	guest := issuer == "urn:netode:mobile-api" && strings.HasPrefix(claims.Scope, "profile:guest:")
+	if issuer == "urn:netode:mobile-api" && (guest || strings.HasPrefix(claims.Scope, "profile:subscription:")) {
+		id := strings.TrimPrefix(strings.TrimPrefix(claims.Scope, "profile:subscription:"), "profile:guest:")
+		if _, ok := profile.SubscriptionVariant(id); ok {
+			selected = id
+		}
+	}
+	if envelope.ExactMembers(fields["cnf"], "jkt") != nil || claims.Iss != issuer || claims.Aud != audience || claims.Scope != "profile:read" && !accountOnly && selected == "" || !identifier(claims.Sub) || len(claims.SID) != 43 || claims.CNF.JKT != thumb || claims.IAT > now+5 || claims.IAT < now-900 || claims.Exp <= now || claims.Exp > claims.IAT+900 || claims.Exp-claims.IAT != r.Expires {
 		return result, ErrPolicy
 	}
 	if b, e := base64.RawURLEncoding.Strict().DecodeString(claims.SID); e != nil || len(b) != 32 {
 		return result, ErrPolicy
 	}
-	return Tokens{r.Access, r.Refresh, claims.Sub, claims.SID, thumb, claims.Exp}, nil
+	return Tokens{Access: r.Access, Refresh: r.Refresh, Account: claims.Sub, Session: claims.SID, Thumb: thumb, Expires: claims.Exp, AccountOnly: accountOnly, SubscriptionID: selected, Guest: guest}, nil
 }

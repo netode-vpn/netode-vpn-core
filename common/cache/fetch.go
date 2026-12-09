@@ -10,6 +10,27 @@ import (
 )
 
 func cachedBootstrap(s State, roots map[uint64]trust.Root, n int64) (fetch.Manifest, error) {
+	return bootstrapAt(s, roots, n, false)
+}
+
+// IsNetodeSubscription uses only current credentials metadata.
+func IsNetodeSubscription(raw []byte, pin trust.Root, sample Sample, input string) (bool, error) {
+	s, roots, err := read(raw, pin)
+	if err != nil {
+		return false, err
+	}
+	n, err := now(s.Clock, sample)
+	if err != nil {
+		return false, err
+	}
+	m, err := cachedBootstrap(s, roots, n)
+	return m.SubscriptionToken(input) != "", err
+}
+
+// locatorOnly permits historical expiry solely for unauthenticated metadata
+// delivery. Historical signatures, current revocations and TLS identities still
+// apply. This policy MUST NOT be used for credentials, sessions or profiles.
+func bootstrapAt(s State, roots map[uint64]trust.Root, n int64, locatorOnly bool) (fetch.Manifest, error) {
 	saved := s.Bootstrap
 	if saved == nil || s.Delegation == nil {
 		return fetch.Manifest{}, ErrMissing
@@ -41,7 +62,7 @@ func cachedBootstrap(s State, roots map[uint64]trust.Root, n int64) (fetch.Manif
 			return fetch.Manifest{}, trust.ErrTrust
 		}
 	}
-	if n >= o.ExpiresAt().Unix() {
+	if !locatorOnly && n >= o.ExpiresAt().Unix() {
 		return fetch.Manifest{}, envelope.ErrTime
 	}
 	m, err := fetch.DecodeManifest(o)
@@ -53,6 +74,41 @@ func cachedBootstrap(s State, roots map[uint64]trust.Root, n int64) (fetch.Manif
 		return m, trust.ErrTrust
 	}
 	return m, nil
+}
+
+// PrepareMetadataFetch never authorizes an expired paid endpoint. Only the
+// metadata locator may be historical; the response must pass Apply atomically.
+func PrepareMetadataFetch(raw []byte, pin trust.Root, scope envelope.Scope, sample Sample) (nodes []profile.Endpoint, manifest fetch.Manifest, routingOnly bool, err error) {
+	s, roots, err := read(raw, pin)
+	if err != nil {
+		return nil, fetch.Manifest{}, false, err
+	}
+	n, err := now(s.Clock, sample)
+	if err != nil {
+		return nil, fetch.Manifest{}, false, err
+	}
+	m, err := bootstrapAt(s, roots, n, true)
+	if err != nil {
+		return nil, m, false, err
+	}
+	routingOnly = s.RoutingPreset != nil
+	b, err := cached(s, roots, scope, n)
+	if err != nil {
+		if errors.Is(err, ErrMissing) {
+			return nil, m, routingOnly, nil
+		}
+		if errors.Is(err, trust.ErrTrust) || errors.Is(err, envelope.ErrTime) {
+			if _, verified := verifiedCached(s, roots, scope, n); verified == nil {
+				return nil, m, routingOnly, nil
+			}
+		}
+		return nil, m, false, err
+	}
+	nodes = append([]profile.Endpoint{}, b.Endpoints...)
+	if len(nodes) > 3 {
+		nodes = nodes[:3]
+	}
+	return nodes, m, routingOnly, nil
 }
 
 // PrepareFetch is private worker input, never an IPC response. It does not arm TUN recovery.

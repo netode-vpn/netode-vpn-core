@@ -61,10 +61,7 @@ internal class DeviceIdentity(context: Context, private val alias: String, creat
         } else if (info.isInsideSecureHardware) "HARDWARE" else "SOFTWARE"
     }
     fun proof(method: String, target: String, access: String, nonce: String): String {
-        val uri = URI(target)
-        check(method in setOf("GET", "POST") && uri.scheme == "https" && uri.host != null &&
-            uri.userInfo == null && uri.query == null && uri.fragment == null && uri.port == -1 &&
-            uri.path in setOf("/api/m/v1/auth/session", "/api/m/v1/auth/refresh", "/api/m/v1/auth/logout", "/api/m/v1/profile")) { "SESSION_PROOF_TARGET_REJECTED" }
+        check(isDeviceProofTarget(method, URI(target))) { "SESSION_PROOF_TARGET_REJECTED" }
         check(nonce.length <= 512 && access.length <= 4096)
         val jwk = JSONObject().put("kty","EC").put("crv","P-256").put("x",x).put("y",y)
         val header = JSONObject().put("typ","dpop+jwt").put("alg","ES256").put("jwk",jwk)
@@ -98,5 +95,37 @@ internal class DeviceIdentity(context: Context, private val alias: String, creat
         fun generate(action: (Boolean)->Unit) {
             try { action(true) } catch (_: StrongBoxUnavailableException) { action(false) }
         }
+    }
+}
+
+internal fun isDeviceProofTarget(method: String, uri: URI): Boolean {
+    if (uri.scheme != "https" || uri.host == null || uri.userInfo != null ||
+        uri.query != null || uri.fragment != null || uri.port != -1) return false
+    return when (uri.path) {
+        "/api/m/v1/auth/register", "/api/m/v1/auth/email-resend",
+        "/api/m/v1/auth/tg/start", "/api/m/v1/auth/tg/poll",
+        "/api/m/v1/account/link/telegram/start", "/api/m/v1/account/link/telegram/poll",
+        "/api/m/v1/account/link/telegram/code", "/api/m/v1/account/link/telegram/code/status",
+        "/api/m/v1/account/link/google",
+        "/api/m/v1/account/email-password",
+        "/api/m/v1/account/password",
+        "/api/m/v1/account/close",
+        "/api/m/v1/account/close/telegram/start", "/api/m/v1/account/close/telegram/poll",
+        "/api/m/v1/account/devices/revoke",
+        "/api/m/v1/auth/pair/claim", "/api/m/v1/auth/pair/poll",
+        "/api/m/v1/guest/session", "/api/m/v1/guest/upgrade" ->
+            method == "POST" && uri.rawPath == uri.path
+        "/api/m/v1/account", "/api/m/v1/account/devices", "/api/m/v1/subscription/link" ->
+            method == "GET" && uri.rawPath == uri.path
+        "/api/m/v1/billing/trial" -> method in setOf("GET", "POST") && uri.rawPath == uri.path
+        "/api/m/v1/support/tickets" -> method in setOf("GET", "POST") && uri.rawPath == uri.path
+        "/api/m/v1/billing/checkout-link", "/api/m/v1/billing/checkout-status",
+        "/api/m/v1/billing/checkout-resume", "/api/m/v1/billing/quote",
+        "/api/m/v1/auth/select" -> method == "POST"
+        "/api/m/v1/billing/plans", "/api/m/v1/subscription",
+        "/api/m/v1/subscriptions" -> method == "GET"
+        "/api/m/v1/auth/session", "/api/m/v1/auth/refresh", "/api/m/v1/auth/logout",
+        "/api/m/v1/profile" -> method == "GET" || method == "POST"
+        else -> false
     }
 }
