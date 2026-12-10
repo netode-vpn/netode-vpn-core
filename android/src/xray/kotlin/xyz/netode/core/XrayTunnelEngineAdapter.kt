@@ -76,7 +76,7 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
             val allowLan = request.networkSettings.allowLan && !strictMode
             val requestedMtu = request.networkSettings.mtu.takeIf { it in 1280..1500 } ?: 1280
             val customRulesBytes = request.destinationRules.rules.toByteArray(Charsets.UTF_8)
-            val ruDirect = !strictMode
+            val ruDirect = !strictMode && request.networkSettings.russianSitesDirect
 
             val neutralBytes: ByteArray = try {
                 when {

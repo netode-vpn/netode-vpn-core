@@ -14,8 +14,74 @@ internal object CoreAppRouting {
     internal data class Snapshot(val policy: Policy, val installed: Map<String, Int>)
     private val lock=Any()
     private var store: CoreSecureStore?=null
-    // Deliberately narrow, bundled compatibility preset. Never match names or package prefixes.
-    private val ruPreset=setOf("ru.sberbankmobile","ru.rostel")
+    // Curated Russian banks, government portals, payment apps, and major local services.
+    // Exact package IDs only — never match display names or broad prefixes.
+    internal val ruPreset = setOf(
+        // Major Russian banks & fintech
+        "ru.sberbankmobile",
+        "com.sberbank.sbol",
+        "ru.sberbank.sberbankid",
+        "ru.sberbank.spasibo",
+        "com.idamob.tinkoff.android",
+        "ru.tinkoff.investing",
+        "ru.tinkoff.mb.business",
+        "ru.vtb24.mobilebanking.android",
+        "ru.alfabank.mobile.android",
+        "ru.alfabank.oavdo.amc",
+        "ru.gazprombank.android.mobilebank.app",
+        "ru.raiffeisennews",
+        "ru.sovcomcard.halva.v1",
+        "ru.halva.halvacard",
+        "ru.pochtabank.dbo",
+        "ru.rshb.dbo",
+        "logo.com.mbanking",
+        "ru.rosbank.android",
+        "ru.mts.bank",
+        "ru.mtsbank.wallet",
+        "ru.ozon.fintech.finance",
+        "com.yandex.bank",
+        "ru.yoo.money",
+        "ru.nspk.mirpay",
+        "ru.nspk.sbpay",
+        "ru.otpbank.mobile",
+        "com.openbank",
+        "ru.mkb.mobile",
+        "ru.uralsib.mb.android",
+        "com.akbars.mobile",
+        "ru.bspb",
+        "ru.unicredit.android",
+        "ru.homecredit.mycredit",
+        "ru.tochka.bank",
+        // Government & municipal services
+        "ru.rostel",
+        "ru.gosuslugi.auto",
+        "ru.gosuslugi.goskey",
+        "ru.gosuslugi.pos",
+        "ru.nalog.lkfl",
+        "ru.nalog.npd",
+        "ru.mos.app",
+        "ru.mos.em",
+        "ru.russianpost.client",
+        // Major RU domestic apps (marketplaces, maps, taxi, telecom)
+        "ru.ozon.app.android",
+        "com.wildberries.ru",
+        "ru.yandex.taxi",
+        "ru.yandex.yandexmaps",
+        "ru.yandex.yandexnavi",
+        "ru.beru.android",
+        "ru.foodfox.client",
+        "com.avito.android",
+        "ru.dublgis.dgismobile",
+        "ru.rzd.pass",
+        "com.vkontakte.android",
+        "ru.kinopoisk",
+        "ru.rutube.app",
+        "ru.cdek.mobile",
+        "ru.megafon.mlk",
+        "ru.mts.mymts",
+        "ru.beeline.services",
+        "ru.tele2.mytele2",
+    )
     private val packagePattern=Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
 
     private fun store(context: Context): CoreSecureStore = store?:CoreSecureStore(context.applicationContext,

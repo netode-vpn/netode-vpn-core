@@ -234,7 +234,7 @@ func ParseRequest(raw []byte) (Request, error) {
 		if !validDestinationRouting(r.Op, r.Params) {
 			return r, ErrRequest
 		}
-	case "network_settings_status", "set_network_mtu", "set_network_lan", "apply_network_settings":
+	case "network_settings_status", "set_network_mtu", "set_network_lan", "set_russian_sites_direct", "set_kill_switch_soft", "apply_network_settings":
 		if !validNetworkSettings(r.Op, r.Params) {
 			return r, ErrRequest
 		}

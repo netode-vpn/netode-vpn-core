@@ -58,7 +58,15 @@ func ApplyTunnelDNS(config string, raw []byte, strict bool, presetRaw []byte) (s
 	return applyDestinationRules(config, raw, strict, presetRaw, true, nil)
 }
 
+// ApplyTunnelNetwork allows only the on-link prefixes supplied by the device.
 func ApplyTunnelNetwork(config string, raw []byte, strict bool, presetRaw []byte, lanCIDRs string) (string, error) {
+	return ApplyTunnelNetworkV2(config, raw, strict, presetRaw, lanCIDRs, false)
+}
+
+// ApplyTunnelNetworkV2 applies custom rules, optional signed cloud preset (or built-in
+// Russian direct domain suffixes when russianDirect is true and no signed preset is set),
+// and optional LAN CIDRs.
+func ApplyTunnelNetworkV2(config string, raw []byte, strict bool, presetRaw []byte, lanCIDRs string, russianDirect bool) (string, error) {
 	if len(lanCIDRs) > 4096 {
 		return "", routing.ErrTunnelRouting
 	}
@@ -66,10 +74,14 @@ func ApplyTunnelNetwork(config string, raw []byte, strict bool, presetRaw []byte
 	if lanCIDRs != "" {
 		prefixes = strings.Split(lanCIDRs, ",")
 	}
-	return applyDestinationRules(config, raw, strict, presetRaw, true, prefixes)
+	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, true, prefixes, russianDirect)
 }
 
 func applyDestinationRules(config string, raw []byte, strict bool, presetRaw []byte, interceptDNS bool, lan []string) (string, error) {
+	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, interceptDNS, lan, false)
+}
+
+func applyDestinationRulesWithRu(config string, raw []byte, strict bool, presetRaw []byte, interceptDNS bool, lan []string, russianDirect bool) (string, error) {
 	var rules []routing.DestinationRule
 	if len(raw) > 96<<10 || envelope.DecodeStrict(raw, &rules) != nil || rules == nil {
 		return "", routing.ErrInvalidDestinationRule
@@ -80,6 +92,15 @@ func applyDestinationRules(config string, raw []byte, strict bool, presetRaw []b
 		preset, err = routing.DecodeCloudPreset(presetRaw)
 		if err != nil {
 			return "", err
+		}
+	} else if !strict && russianDirect {
+		suffixes := routing.EmbeddedRussianDirectSuffixes()
+		preset.Rules = make([]routing.PresetRule, 0, len(suffixes))
+		for _, s := range suffixes {
+			preset.Rules = append(preset.Rules, routing.PresetRule{
+				Kind:  routing.Suffix,
+				Value: s,
+			})
 		}
 	}
 	if interceptDNS {

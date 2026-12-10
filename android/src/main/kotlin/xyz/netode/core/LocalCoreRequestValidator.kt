@@ -16,6 +16,8 @@ internal object LocalCoreRequestValidator {
         "classic_select_active",
         "classic_preferences",
         "classic_link_take",
+        "set_russian_sites_direct",
+        "set_kill_switch_soft",
     )
 
     fun isPlatformOp(op: String): Boolean = op in platformOps
@@ -43,6 +45,9 @@ internal object LocalCoreRequestValidator {
                 params.length() == 1 && profileId != null && profileId.length in 1..128
             }
             "classic_preferences" -> validateClassicPreferences(params)
+            "set_russian_sites_direct", "set_kill_switch_soft" -> {
+                params.length() == 1 && params.opt("enabled") is Boolean
+            }
             else -> false
         }
         return if (validParams) obj else null

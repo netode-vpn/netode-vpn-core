@@ -57,7 +57,9 @@ func Opaque(value string) bool {
 	raw, err := base64.RawURLEncoding.Strict().DecodeString(value)
 	return err == nil && len(raw) == 32 && len(value) == 43
 }
-func PlanDays(id string) int { return map[string]int{"vpn_1m": 30, "vpn_3m": 90, "vpn_6m": 180}[id] }
+func PlanDays(id string) int {
+	return map[string]int{"vpn_1d": 1, "vpn_1w": 7, "vpn_1m": 30, "vpn_3m": 90, "vpn_6m": 180}[id]
+}
 func MethodCurrency(method string) string {
 	return map[string]string{"card_rub": "RUB", "sbp": "RUB", "crypto": "EUR", "balance": "EUR"}[method]
 }
@@ -82,7 +84,7 @@ func members(raw []byte, nullable string, names ...string) bool {
 }
 func DecodeCatalog(raw []byte, account, thumb string, now int64) (Catalog, error) {
 	var value Catalog
-	if len(raw) == 0 || len(raw) > 16384 || envelope.DecodeStrict(raw, &value) != nil || !members(raw, "", "v", "account_scope", "device_key_thumbprint", "observed_at", "expires_at", "revision", "plans") || !context(value.V, value.Account, value.Thumb, account, thumb, value.Observed, value.Expires, now, 300) || !Opaque(value.Revision) || len(value.Plans) != 3 {
+	if len(raw) == 0 || len(raw) > 16384 || envelope.DecodeStrict(raw, &value) != nil || !members(raw, "", "v", "account_scope", "device_key_thumbprint", "observed_at", "expires_at", "revision", "plans") || !context(value.V, value.Account, value.Thumb, account, thumb, value.Observed, value.Expires, now, 300) || !Opaque(value.Revision) || len(value.Plans) < 1 || len(value.Plans) > 5 {
 		return value, ErrSnapshot
 	}
 	var fields map[string]json.RawMessage

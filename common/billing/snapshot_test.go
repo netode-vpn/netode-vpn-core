@@ -83,3 +83,24 @@ func TestQuoteRejectsAmbiguousJsonAndInconsistentTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestShortPlansDayAndWeekAccepted(t *testing.T) {
+	c := Catalog{V: 1, Account: "12", Thumb: "device", Observed: 1000, Expires: 1300, Revision: strings.Repeat("A", 43)}
+	for _, id := range []string{"vpn_1d", "vpn_1w", "vpn_1m", "vpn_3m", "vpn_6m"} {
+		c.Plans = append(c.Plans, Plan{id, PlanDays(id), 2, []Price{{"sbp", "RUB", 2000}}})
+	}
+	raw, _ := json.Marshal(c)
+	decoded, err := DecodeCatalog(raw, "12", "device", 1001)
+	if err != nil {
+		t.Fatalf("5-plan catalog rejected: %v", err)
+	}
+	if len(decoded.Plans) != 5 || decoded.Plans[0].ID != "vpn_1d" || decoded.Plans[0].Days != 1 || decoded.Plans[1].ID != "vpn_1w" || decoded.Plans[1].Days != 7 {
+		t.Fatalf("unexpected decoded plans: %+v", decoded.Plans)
+	}
+	sub := "5"
+	q1d := Quote{1, "12", "device", 1000, 1120, c.Revision, "vpn_1d", "sbp", "RUB", 2000, 1, 2, &sub, "renew", 1000 + 86400, false, strings.Repeat("A", 43)}
+	qr, _ := json.Marshal(q1d)
+	if _, err := DecodeQuote(qr, "12", "device", 1001); err != nil {
+		t.Fatalf("1d quote rejected: %v", err)
+	}
+}

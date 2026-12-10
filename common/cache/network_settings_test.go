@@ -21,6 +21,13 @@ func TestNetworkSettingsRequestBoundary(t *testing.T) {
 		{"set_network_mtu", `{"expected_revision":0,"mtu":null}`, false},
 		{"set_network_mtu", `{"expected_revision":0,"mtu":"1400"}`, false},
 		{"set_network_mtu", `{"expected_revision":-1,"mtu":1400}`, false},
+		{"set_russian_sites_direct", `{"enabled":true}`, true},
+		{"set_russian_sites_direct", `{"enabled":false}`, true},
+		{"set_russian_sites_direct", `{"enabled":null}`, false},
+		{"set_russian_sites_direct", `{"enabled":"false"}`, false},
+		{"set_kill_switch_soft", `{"enabled":true}`, true},
+		{"set_kill_switch_soft", `{"enabled":false}`, true},
+		{"set_kill_switch_soft", `{}`, false},
 		{"apply_network_settings", `{"expected_revision":1}`, true},
 		{"apply_network_settings", `{"expected_revision":1,"mtu":1400}`, false},
 	} {

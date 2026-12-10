@@ -108,11 +108,13 @@ internal class SingboxTunnelEngineAdapter : TunnelEngineAdapter {
             val networkSettings = request.networkSettings
             fun configureNetwork(lan: String = ""): String {
                 val rules = request.destinationRules.rules.toByteArray(Charsets.UTF_8)
+                val russianDirect = mode != "strict" && networkSettings.russianSitesDirect
+                val cloudPreset = if (russianDirect) request.cloudRulesPreset else null
                 val routed = try {
                     if (endpoint != null || importedConfig != null || lan.isNotEmpty()) {
-                        Netapi.applyTunnelNetwork(baseConfig, rules, mode == "strict", request.cloudRulesPreset, lan)
+                        Netapi.applyTunnelNetworkV2(baseConfig, rules, mode == "strict", cloudPreset, lan, russianDirect)
                     } else {
-                        Netapi.applyDestinationRulesWithPreset(baseConfig, rules, mode == "strict", request.cloudRulesPreset)
+                        Netapi.applyDestinationRulesWithPreset(baseConfig, rules, mode == "strict", cloudPreset)
                     }
                 } finally { rules.fill(0) }
                 if (networkSettings.mtu == 0 && !(BuildConfig.DEBUG && request.diagnostics)) return routed

@@ -692,7 +692,18 @@ class NetodeVpnService : VpnService() {
                 return
             }
             recordStartFailure(actualStage, actualCause as? Exception ?: failure, profile)
-            closeEngine()
+            val retryEndpoint = switchFrom ?: endpoint
+            val retryClassic = classicTarget
+            val canRetry = recoveryAllowed && (retryEndpoint != null || retryClassic != null) && RecoveryPolicy.retryable(actualStage)
+            val killSwitchEnabled = runCatching { CoreNetworkSettings.snapshot(this).killSwitchSoft }
+                .getOrElse { networkSettingsSnapshot?.killSwitchSoft != false }
+            val holdTunnelForKillSwitch = canRetry && killSwitchEnabled && tun != null
+            if (!holdTunnelForKillSwitch) {
+                closeEngine()
+            } else {
+                // Soft kill switch: stop engine sockets while keeping TUN blackhole fd open until reconnect or user stop.
+                runCatching { adapter.close() }
+            }
             if (generation.get() == ticket) {
                 CoreStatus.savedStartPending = false
                 CoreStatus.connectStage = ""
@@ -703,9 +714,6 @@ class NetodeVpnService : VpnService() {
                 val causeEx = actualCause as? Exception ?: failure
                 CoreStatus.error = if ((savedEndpoint != null || restoring) && actualStage == "COMPOSE")
                     "SAVED_START_FAILED_${CoreRuntime.failureCode(causeEx)}" else "ENGINE_START_FAILED_$actualStage"
-                val retryEndpoint = switchFrom ?: endpoint
-                val retryClassic = classicTarget
-                val canRetry = recoveryAllowed && (retryEndpoint != null || retryClassic != null) && RecoveryPolicy.retryable(actualStage)
                 VpnNotification.update(
                     this,
                     if (canRetry) ConnectionNotificationState.RETRYING else ConnectionNotificationState.FAILED,

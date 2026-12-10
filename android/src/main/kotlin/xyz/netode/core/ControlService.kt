@@ -193,6 +193,7 @@ class ControlService : Service() {
                                     "session_select_subscription", "subscriptions_status", "session_subscriptions", "session_account_login",
                                     "subscription_status", "session_subscription", "app_routing_status", "app_routing_apps",
                                     "set_app_routing", "ack_app_routing_notice", "server_status", "set_server_preferences",
+                                    "network_settings_status", "set_network_mtu", "set_network_lan", "set_russian_sites_direct", "set_kill_switch_soft", "apply_network_settings",
                                     "server_check", "cancel_server_check", "status", "start", "stop", "pause", "resume",
                                     "classic_status", "classic_select_active", "classic_preferences", "classic_link_take",
                                     "classic_batch_check", "classic_batch_status", "cancel_classic_batch_check",
@@ -411,6 +412,8 @@ class ControlService : Service() {
                 "network_settings_status" -> reply.put("data", CoreNetworkSettings.snapshot(this).json())
                 "set_network_mtu" -> reply.put("data", CoreNetworkSettings.setMtu(this, request.getJSONObject("params")))
                 "set_network_lan" -> reply.put("data", CoreNetworkSettings.setLan(this, request.getJSONObject("params")))
+                "set_russian_sites_direct" -> reply.put("data", CoreNetworkSettings.setRussianSitesDirect(this, request.getJSONObject("params")))
+                "set_kill_switch_soft" -> reply.put("data", CoreNetworkSettings.setKillSwitchSoft(this, request.getJSONObject("params")))
                 "apply_network_settings" -> reply.put("data", CoreNetworkSettings.apply(this, request.getJSONObject("params")))
                 "server_status" -> reply.put("data", CoreServers.summary(this))
                 "server_check" -> reply.put("code", "ACCEPTED").put("data", CoreServers.start(this, request))

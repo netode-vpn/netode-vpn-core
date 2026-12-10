@@ -5,8 +5,19 @@ import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 
 internal object CoreNetworkSettings {
-    data class Snapshot(val revision: Long = 0, val mtu: Int = 0, val allowLan: Boolean = false) {
-        fun json(): JSONObject = JSONObject().put("revision", revision).put("mtu", mtu).put("allow_lan", allowLan)
+    data class Snapshot(
+        val revision: Long = 0,
+        val mtu: Int = 0,
+        val allowLan: Boolean = false,
+        val russianSitesDirect: Boolean = true,
+        val killSwitchSoft: Boolean = true,
+    ) {
+        fun json(): JSONObject = JSONObject()
+            .put("revision", revision)
+            .put("mtu", mtu)
+            .put("allow_lan", allowLan)
+            .put("russian_sites_direct", russianSitesDirect)
+            .put("kill_switch_soft", killSwitchSoft)
     }
 
     private const val MAX_REVISION = 9_007_199_254_740_991L
@@ -22,10 +33,20 @@ internal object CoreNetworkSettings {
         if (raw.isEmpty()) return Snapshot()
         val json = JSONObject(String(raw, Charsets.UTF_8))
         val version = json.getInt("v")
-        check((version == 1 && json.length() == 3) || (version == 2 && json.length() == 4)) {
+        check(
+            (version == 1 && json.length() == 3) ||
+                (version == 2 && json.length() == 4) ||
+                (version == 3 && json.length() == 6),
+        ) {
             "NETWORK_SETTINGS_STORAGE"
         }
-        val result = Snapshot(json.getLong("revision"), json.getInt("mtu"), version == 2 && json.getBoolean("allow_lan"))
+        val result = Snapshot(
+            revision = json.getLong("revision"),
+            mtu = json.getInt("mtu"),
+            allowLan = version >= 2 && json.getBoolean("allow_lan"),
+            russianSitesDirect = if (version >= 3) json.getBoolean("russian_sites_direct") else true,
+            killSwitchSoft = if (version >= 3) json.getBoolean("kill_switch_soft") else true,
+        )
         check(result.revision in 0..MAX_REVISION &&
             (result.mtu == 0 || result.mtu in 1280..1500)) { "NETWORK_SETTINGS_STORAGE" }
         return result
@@ -39,7 +60,9 @@ internal object CoreNetworkSettings {
     fun snapshot(context: Context): Snapshot = synchronized(lock) { read(context) }
 
     private fun expected(context: Context, params: JSONObject): Snapshot = read(context).also {
-        check(it.revision == params.getLong("expected_revision")) { "NETWORK_SETTINGS_STALE" }
+        if (params.has("expected_revision")) {
+            check(it.revision == params.getLong("expected_revision")) { "NETWORK_SETTINGS_STALE" }
+        }
     }
 
     fun setMtu(context: Context, params: JSONObject): JSONObject =
@@ -47,6 +70,12 @@ internal object CoreNetworkSettings {
 
     fun setLan(context: Context, params: JSONObject): JSONObject =
         update(context, params) { it.copy(allowLan = params.getBoolean("allow_lan")) }
+
+    fun setRussianSitesDirect(context: Context, params: JSONObject): JSONObject =
+        update(context, params) { it.copy(russianSitesDirect = params.getBoolean("enabled")) }
+
+    fun setKillSwitchSoft(context: Context, params: JSONObject): JSONObject =
+        update(context, params) { it.copy(killSwitchSoft = params.getBoolean("enabled")) }
 
     private fun update(context: Context, params: JSONObject, change: (Snapshot) -> Snapshot): JSONObject = synchronized(lock) {
         val before = expected(context, params)
@@ -57,7 +86,7 @@ internal object CoreNetworkSettings {
         runBlocking {
             store(context).update { raw ->
                 check(decode(raw).revision == before.revision) { "NETWORK_SETTINGS_STALE" }
-                next.json().put("v", 2).toString().toByteArray(Charsets.UTF_8)
+                next.json().put("v", 3).toString().toByteArray(Charsets.UTF_8)
             }
         }.fill(0)
         next.json()

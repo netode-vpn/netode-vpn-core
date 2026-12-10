@@ -11,6 +11,14 @@ func validNetworkSettings(op string, raw json.RawMessage) bool {
 		var params map[string]json.RawMessage
 		return json.Unmarshal(raw, &params) == nil && params != nil && len(params) == 0
 	}
+	if op == "set_russian_sites_direct" || op == "set_kill_switch_soft" {
+		var params struct {
+			Enabled *bool `json:"enabled"`
+		}
+		return envelope.ExactMembers(raw, "enabled") == nil &&
+			envelope.DecodeStrict(raw, &params) == nil &&
+			params.Enabled != nil
+	}
 
 	var params struct {
 		Revision uint64 `json:"expected_revision"`
