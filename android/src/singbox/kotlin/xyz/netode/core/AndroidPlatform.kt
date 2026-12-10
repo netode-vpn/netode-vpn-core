@@ -94,7 +94,14 @@ internal class AndroidPlatform(private val service: NetodeVpnService,
         val monitor = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 trace(NetworkDiagnostics.Kind.AVAILABLE,network)
-                synchronized(lock) { if (!closed) preferred = network }
+                synchronized(lock) {
+                    if (closed) return
+                    val curCaps = preferred?.let { capabilities[it] }
+                    val curValidated = curCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true &&
+                        !curCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+                    if (!curValidated) preferred = network
+                    refreshSelection()
+                }
             }
             override fun onCapabilitiesChanged(network: Network, value: NetworkCapabilities) {
                 // value bits: INTERNET=1, VALIDATED=2. No synchronous callback queries.
@@ -126,7 +133,7 @@ internal class AndroidPlatform(private val service: NetodeVpnService,
             val request = NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
             if (Build.VERSION.SDK_INT >= 31) connectivity.registerBestMatchingNetworkCallback(request, monitor, networkHandler)
-            else connectivity.requestNetwork(request, monitor, networkHandler)
+            else connectivity.registerNetworkCallback(request, monitor, networkHandler)
             callback = monitor
             val defaultNetwork = if (preferDefault) connectivity.activeNetwork else null
             for (network in connectivity.allNetworks) {
@@ -164,7 +171,17 @@ internal class AndroidPlatform(private val service: NetodeVpnService,
             if (index == 0 || props.linkAddresses.isEmpty()) return null
             return PhysicalNetwork(network, props, caps, index)
         }
-        selected = preferred?.let { candidate(it) } ?: capabilities.keys.firstNotNullOfOrNull { candidate(it) }
+        val best = capabilities.keys.mapNotNull(::candidate).maxByOrNull { item ->
+            physicalNetworkScore(
+                validated = item.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                captivePortal = item.capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+                ethernet = item.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+                wifi = item.capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                preferred = item.network == preferred,
+            )
+        }
+        selected = best
+        if (best != null) preferred = best.network
         trace(NetworkDiagnostics.Kind.SELECT,selected?.network)
         if (selected != null) ready.countDown()
         val activeListener = listener ?: return
@@ -236,7 +253,7 @@ internal class AndroidPlatform(private val service: NetodeVpnService,
         val config = TunConfiguration(options.getMTU(), addresses, service.dnsServer)
         if (reuseTun) return service.reuseTun(config)
         check(service.tun == null) { "TUN already exists" }
-        val builder = service.Builder().setSession("Netode Dev")
+        val builder = service.Builder().setSession("Netode VPN")
             .setMtu(config.mtu).setBlocking(false)
             .setUnderlyingNetworks(selected?.let { arrayOf(it.network) } ?: emptyArray())
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)

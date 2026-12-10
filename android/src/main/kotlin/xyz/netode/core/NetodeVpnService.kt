@@ -19,6 +19,56 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
 
+internal const val DEFAULT_TUN_DNS = "100.65.1.2"
+
+internal fun tunPeerDns(configJson: String): String {
+    val tunAddr = runCatching {
+        val inbounds = JSONObject(configJson).optJSONArray("inbounds") ?: return@runCatching null
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(i) ?: continue
+            if (inbound.optString("type") != "tun") continue
+            val addresses = inbound.optJSONArray("address") ?: continue
+            for (j in 0 until addresses.length()) {
+                val entry = addresses.optString(j)
+                if (entry.contains(".") && !entry.contains(":")) return@runCatching entry
+            }
+        }
+        null
+    }.getOrNull() ?: return DEFAULT_TUN_DNS
+    val host = tunAddr.substringBefore("/")
+    val prefix = tunAddr.substringAfter("/", "30").toIntOrNull() ?: 30
+    val parts = host.split(".")
+    if (parts.size != 4) return DEFAULT_TUN_DNS
+    val octets = parts.map { it.toIntOrNull() ?: return DEFAULT_TUN_DNS }
+    if (octets.any { it !in 0..255 }) return DEFAULT_TUN_DNS
+    // Never return a FakeIP (198.18.0.0/15) or public DNS that triggers Android Opportunistic DoT (:853).
+    if (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) return DEFAULT_TUN_DNS
+    val last = octets[3]
+    val peer = when {
+        prefix == 30 && (last and 3) == 1 -> last + 1
+        prefix == 30 && (last and 3) == 2 -> last - 1
+        last in 1..253 -> last + 1
+        else -> return DEFAULT_TUN_DNS
+    }
+    return "${octets[0]}.${octets[1]}.${octets[2]}.$peer"
+}
+
+internal fun physicalNetworkScore(
+    validated: Boolean,
+    captivePortal: Boolean,
+    ethernet: Boolean,
+    wifi: Boolean,
+    preferred: Boolean,
+): Int {
+    var score = 0
+    if (validated && !captivePortal) score += 100
+    else if (!captivePortal) score += 40
+    if (ethernet) score += 30
+    else if (wifi) score += 20
+    if (preferred) score += 10
+    return score
+}
+
 internal data class TunConfiguration(val mtu: Int, val addresses: List<Pair<String, Int>>, val dns: String)
 
 class NetodeVpnService : VpnService() {
@@ -58,7 +108,7 @@ class NetodeVpnService : VpnService() {
     @Volatile private var tunConfiguration: TunConfiguration? = null
     @Volatile internal var tunInstance: String? = null
         private set
-    internal var dnsServer = "1.1.1.1"
+    internal var dnsServer = DEFAULT_TUN_DNS
     private var retryAttempt = 0
     @Volatile private var recoveryAllowed = false
     @Volatile internal var appRoutingSnapshot: CoreAppRouting.Snapshot? = null

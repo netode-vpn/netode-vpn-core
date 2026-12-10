@@ -138,7 +138,7 @@ internal class SingboxTunnelEngineAdapter : TunnelEngineAdapter {
             service.dnsServer = if (request.nodeDns) {
                 JSONObject(config).getJSONArray("outbounds").getJSONObject(0).getString("server")
             } else {
-                "1.1.1.1"
+                tunPeerDns(config)
             }
 
             val base = service.filesDir.resolve("core").apply { mkdirs() }
