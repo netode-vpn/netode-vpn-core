@@ -316,12 +316,14 @@ func (e *Engine) DialOutbound(ctx context.Context, outbound engine.OutboundSpec,
 	if err != nil {
 		return nil, err
 	}
-	conn, err := core.Dial(ctx, inst, dest)
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	conn, err := core.Dial(connCtx, inst, dest)
 	if err != nil {
+		cancelConn()
 		_ = inst.Close()
 		return nil, err
 	}
-	return &ephemeralXrayConn{Conn: conn, inst: inst}, nil
+	return &ephemeralXrayConn{Conn: conn, inst: inst, cancel: cancelConn}, nil
 }
 
 func (e *Engine) DialPacketOutbound(ctx context.Context, outbound engine.OutboundSpec, targetAddr string, hooks engine.PlatformHooks) (net.PacketConn, error) {
@@ -335,12 +337,14 @@ func (e *Engine) DialPacketOutbound(ctx context.Context, outbound engine.Outboun
 	if err != nil {
 		return nil, err
 	}
-	pc, err := core.DialUDP(ctx, inst)
+	connCtx, cancelConn := context.WithCancel(context.Background())
+	pc, err := core.DialUDP(connCtx, inst)
 	if err != nil {
+		cancelConn()
 		_ = inst.Close()
 		return nil, err
 	}
-	return &ephemeralXrayPacketConn{PacketConn: pc, inst: inst}, nil
+	return &ephemeralXrayPacketConn{PacketConn: pc, inst: inst, cancel: cancelConn}, nil
 }
 
 func startEphemeralXray(outbound engine.OutboundSpec, hooks engine.PlatformHooks) (*core.Instance, error) {
@@ -383,25 +387,37 @@ func parseXrayDest(network xnet.Network, targetAddr string) (xnet.Destination, e
 
 type ephemeralXrayConn struct {
 	net.Conn
-	once sync.Once
-	inst *core.Instance
+	once   sync.Once
+	inst   *core.Instance
+	cancel context.CancelFunc
 }
 
 func (c *ephemeralXrayConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(func() { _ = c.inst.Close() })
+	c.once.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		_ = c.inst.Close()
+	})
 	return err
 }
 
 type ephemeralXrayPacketConn struct {
 	net.PacketConn
-	once sync.Once
-	inst *core.Instance
+	once   sync.Once
+	inst   *core.Instance
+	cancel context.CancelFunc
 }
 
 func (c *ephemeralXrayPacketConn) Close() error {
 	err := c.PacketConn.Close()
-	c.once.Do(func() { _ = c.inst.Close() })
+	c.once.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		_ = c.inst.Close()
+	})
 	return err
 }
 

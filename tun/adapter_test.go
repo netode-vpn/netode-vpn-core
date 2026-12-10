@@ -121,3 +121,121 @@ func TestGVisorTunStackInterceptsDNSAndTracksBytes(t *testing.T) {
 		t.Fatalf("expected non-zero byte counters, got up=%d down=%d", up, down)
 	}
 }
+
+type ctxTrackingTCPHandler struct {
+	mockHandler
+	dialCtxCh chan context.Context
+}
+
+func (h *ctxTrackingTCPHandler) DialTCP(ctx context.Context, _ string) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	h.dialCtxCh <- ctx
+	go func() {
+		defer c2.Close()
+		buf := make([]byte, 64)
+		n, err := c2.Read(buf)
+		if err == nil && n > 0 && ctx.Err() == nil {
+			_, _ = c2.Write(buf[:n])
+		}
+	}()
+	return c1, nil
+}
+
+func buildIPv4TCPSynPacket(srcIP, dstIP [4]byte, srcPort, dstPort uint16, seq uint32) []byte {
+	tcpLen := header.TCPMinimumSize
+	totalLen := header.IPv4MinimumSize + tcpLen
+	pkt := make([]byte, totalLen)
+	ipHdr := header.IPv4(pkt[:header.IPv4MinimumSize])
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(totalLen),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4(srcIP),
+		DstAddr:     tcpip.AddrFrom4(dstIP),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	tcpHdr := header.TCP(pkt[header.IPv4MinimumSize:])
+	tcpHdr.Encode(&header.TCPFields{
+		SrcPort:    srcPort,
+		DstPort:    dstPort,
+		SeqNum:     seq,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, tcpip.AddrFrom4(srcIP), tcpip.AddrFrom4(dstIP), uint16(tcpLen))
+	xsum = checksum.Checksum(pkt[header.IPv4MinimumSize:], xsum)
+	tcpHdr.SetChecksum(^xsum)
+	return pkt
+}
+
+func TestGVisorTunStackKeepsDialTCPContextAliveForStreamLifetime(t *testing.T) {
+	ep := channel.New(64, 1400, "")
+	handler := &ctxTrackingTCPHandler{dialCtxCh: make(chan context.Context, 1)}
+	st, err := NewFromLinkEndpoint(ep, Options{
+		MTU:          1400,
+		Inet4Address: "100.70.2.1/30",
+		RejectIPv6:   true,
+	}, handler)
+	if err != nil {
+		t.Fatalf("NewFromLinkEndpoint failed: %v", err)
+	}
+	defer st.Close()
+
+	syn := buildIPv4TCPSynPacket([4]byte{100, 70, 2, 2}, [4]byte{198, 18, 0, 10}, 51000, 443, 100)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(syn)})
+	ep.InjectInbound(ipv4.ProtocolNumber, pkt)
+	pkt.DecRef()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	synAckPkt := ep.ReadContext(ctx)
+	if synAckPkt == nil {
+		t.Fatal("timed out waiting for SYN-ACK")
+	}
+	rawSynAck := synAckPkt.ToView().AsSlice()
+	srvSeq := header.TCP(rawSynAck[header.IPv4MinimumSize:]).SequenceNumber()
+	synAckPkt.DecRef()
+
+	ack := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ipHdr := header.IPv4(ack[:header.IPv4MinimumSize])
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(ack)),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     tcpip.AddrFrom4([4]byte{100, 70, 2, 2}),
+		DstAddr:     tcpip.AddrFrom4([4]byte{198, 18, 0, 10}),
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	tcpHdr := header.TCP(ack[header.IPv4MinimumSize:])
+	tcpHdr.Encode(&header.TCPFields{
+		SrcPort:    51000,
+		DstPort:    443,
+		SeqNum:     101,
+		AckNum:     srvSeq + 1,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 65535,
+	})
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, tcpip.AddrFrom4([4]byte{100, 70, 2, 2}), tcpip.AddrFrom4([4]byte{198, 18, 0, 10}), header.TCPMinimumSize)
+	tcpHdr.SetChecksum(^checksum.Checksum(ack[header.IPv4MinimumSize:], xsum))
+	ackBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ack)})
+	ep.InjectInbound(ipv4.ProtocolNumber, ackBuf)
+	ackBuf.DecRef()
+
+	select {
+	case dialCtx := <-handler.dialCtxCh:
+		time.Sleep(50 * time.Millisecond)
+		if dialCtx.Err() != nil {
+			t.Fatalf("DialTCP context was prematurely cancelled while TCP stream is still open: %v", dialCtx.Err())
+		}
+		_ = st.Close()
+		select {
+		case <-dialCtx.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("DialTCP context was not cancelled on Stack.Close()")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for DialTCP")
+	}
+}

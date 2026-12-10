@@ -174,13 +174,18 @@ func (s *Stack) handleTCP(req *tcp.ForwarderRequest) {
 		defer s.wg.Done()
 		defer localConn.Close()
 
-		dialCtx, cancelDial := context.WithTimeout(s.ctx, 15*time.Second)
-		remoteConn, err := s.handler.DialTCP(dialCtx, dstAddr)
-		cancelDial()
+		connCtx, cancelConn := context.WithCancel(s.ctx)
+		defer cancelConn()
+		remoteConn, err := s.handler.DialTCP(connCtx, dstAddr)
 		if err != nil {
 			return
 		}
 		defer remoteConn.Close()
+		stopWatch := context.AfterFunc(connCtx, func() {
+			_ = remoteConn.Close()
+			_ = localConn.Close()
+		})
+		defer stopWatch()
 
 		var copyWG sync.WaitGroup
 		copyWG.Add(2)
@@ -225,13 +230,18 @@ func (s *Stack) handleUDP(req *udp.ForwarderRequest) bool {
 			return
 		}
 
-		dialCtx, cancelDial := context.WithTimeout(s.ctx, 10*time.Second)
-		remotePC, err := s.handler.DialUDP(dialCtx, dstAddr)
-		cancelDial()
+		connCtx, cancelConn := context.WithCancel(s.ctx)
+		defer cancelConn()
+		remotePC, err := s.handler.DialUDP(connCtx, dstAddr)
 		if err != nil {
 			return
 		}
 		defer remotePC.Close()
+		stopWatch := context.AfterFunc(connCtx, func() {
+			_ = remotePC.Close()
+			_ = localConn.Close()
+		})
+		defer stopWatch()
 
 		remoteAddr, err := net.ResolveUDPAddr("udp", dstAddr)
 		if err != nil {
