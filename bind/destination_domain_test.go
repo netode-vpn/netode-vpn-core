@@ -156,8 +156,14 @@ func checkDomainDestinationRules(t *testing.T, cloud bool) {
 			t.Fatalf("unexpected address hint for query %d: %v", kind, reply)
 		}
 	}
-	if reply := query("other.example.", dns.TypeA); len(reply.Answer) != 1 || reply.Answer[0].(*dns.A).A.String() != "127.0.0.1" {
-		t.Fatalf("unrelated destination received FakeIP: %v", reply)
+	other := fakeAddress("other.example.")
+	if other == fake || other == vpn {
+		t.Fatal("unrelated destination shares a FakeIP address")
+	}
+	for _, kind := range []uint16{dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeANY} {
+		if reply := query("other.example.", kind); reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 0 {
+			t.Fatalf("unexpected address hint for unrelated query %d: %v", kind, reply)
+		}
 	}
 
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})

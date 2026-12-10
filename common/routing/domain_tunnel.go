@@ -79,44 +79,22 @@ func applyDomainRules(root map[string]json.RawMessage, existing []json.RawMessag
 			json.RawMessage(`{"type":"https","tag":"`+domainResolver+`","server":"1.1.1.1","path":"/dns-query","detour":"proxy","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}`),
 		)
 	}
-	if !rules.empty() {
-		if !hasFakeResolver {
-			servers = append(servers, json.RawMessage(`{"type":"fakeip","tag":"`+fakeResolver+`","inet4_range":"`+fakeIPv4+`"}`))
-		}
-		names := domainSet{
-			exact:    append(append([]string(nil), rules.vpn.exact...), rules.direct.exact...),
-			suffixes: append(append([]string(nil), rules.vpn.suffixes...), rules.direct.suffixes...),
-		}
-		dnsRules := names.where(map[string]any{"query_type": []string{"A"}, "action": "route", "server": fakeResolver, "rewrite_ttl": 60})
-		// For these names, only A carries the association. Suppress address hints
-		// that could let clients skip it, while preserving unrelated query types.
-		dnsRules = append(dnsRules, names.where(map[string]any{
-			"query_type": []string{"AAAA", "HTTPS", "SVCB", "ANY"}, "action": "predefined", "rcode": "NOERROR",
-		})...)
-		dns["rules"], _ = json.Marshal(dnsRules)
-		const expectedExperimental = `{"cache_file":{"enabled":true,"path":"netode-destination-fakeip-v1.db","store_fakeip":true}}`
-		if root["experimental"] != nil && string(root["experimental"]) != expectedExperimental {
-			return nil, ErrTunnelRouting
-		}
-		root["experimental"] = json.RawMessage(expectedExperimental)
-	} else {
-		// In strict mode (no domain rules), strip any non-bootstrap fakeip rules if present.
-		delete(dns, "rules")
-		if hasFakeResolver {
-			filtered := make([]json.RawMessage, 0, len(servers))
-			for _, s := range servers {
-				var meta struct {
-					Tag string `json:"tag"`
-				}
-				if json.Unmarshal(s, &meta) == nil && meta.Tag == fakeResolver {
-					continue
-				}
-				filtered = append(filtered, s)
-			}
-			servers = filtered
-		}
-		delete(root, "experimental")
+	if !hasFakeResolver {
+		servers = append(servers, json.RawMessage(`{"type":"fakeip","tag":"`+fakeResolver+`","inet4_range":"`+fakeIPv4+`"}`))
 	}
+	// Mandatory global FakeIP (198.18.0.0/15) for all IPv4 domains so the client
+	// always forwards domain names to the proxy node (zero DoH/AAAA latency or
+	// local DNS poisoning) while suppressing AAAA/HTTPS/SVCB/ANY address hints.
+	dnsRules := []map[string]any{
+		{"query_type": []string{"A"}, "action": "route", "server": fakeResolver, "rewrite_ttl": 60},
+		{"query_type": []string{"AAAA", "HTTPS", "SVCB", "ANY"}, "action": "predefined", "rcode": "NOERROR"},
+	}
+	dns["rules"], _ = json.Marshal(dnsRules)
+	const expectedExperimental = `{"cache_file":{"enabled":true,"path":"netode-destination-fakeip-v1.db","store_fakeip":true}}`
+	if root["experimental"] != nil && string(root["experimental"]) != expectedExperimental {
+		return nil, ErrTunnelRouting
+	}
+	root["experimental"] = json.RawMessage(expectedExperimental)
 	dns["servers"], _ = json.Marshal(servers)
 	dns["final"] = json.RawMessage(`"` + domainResolver + `"`)
 	dns["reverse_mapping"] = json.RawMessage("false")

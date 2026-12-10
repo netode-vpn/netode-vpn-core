@@ -13,12 +13,12 @@ func TestTunnelDNSInStrictMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, field := range []string{`"action":"hijack-dns","port":[53]`, `"port":[853]`, `"final":"netode-dns-vpn"`,
-		`"detour":"proxy"`, `"server_name":"cloudflare-dns.com"`, `"ip_version":6`, `"198.18.0.0/15"`} {
+		`"detour":"proxy"`, `"server_name":"cloudflare-dns.com"`, `"ip_version":6`, `"198.18.0.0/15"`, fakeResolver, `"cache_file"`} {
 		if !strings.Contains(config, field) {
 			t.Fatalf("missing protected DNS configuration %s", field)
 		}
 	}
-	for _, field := range []string{fakeResolver, directOutbound, "example.net", "cache_file"} {
+	for _, field := range []string{directOutbound, "example.net"} {
 		if strings.Contains(config, field) {
 			t.Fatalf("strict DNS unexpectedly enabled %s", field)
 		}
