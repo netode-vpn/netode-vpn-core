@@ -65,33 +65,192 @@ func init() {
 }
 
 var (
-	protectHookMu     sync.RWMutex
-	activeProtectHook engine.PlatformHooks
-	registerCtrlOnce  sync.Once
+	protectHookMu       sync.RWMutex
+	tunnelProtectHook   engine.PlatformHooks
+	fallbackProtectHook engine.PlatformHooks
+	registerCtrlOnce    sync.Once
+	fakeIPv4Prefix      = netip.MustParsePrefix(engine.DefaultFakeIPv4Range)
 )
 
-func installGlobalProtectController(hooks engine.PlatformHooks) {
+func installGlobalProtectController(hooks engine.PlatformHooks, forTunnel bool) {
 	protectHookMu.Lock()
-	activeProtectHook = hooks
+	if forTunnel {
+		tunnelProtectHook = hooks
+	} else {
+		fallbackProtectHook = hooks
+	}
 	protectHookMu.Unlock()
 
 	registerCtrlOnce.Do(func() {
-		_ = internet.RegisterDialerController(func(_, _ string, conn syscall.RawConn) error {
-			protectHookMu.RLock()
-			h := activeProtectHook
-			protectHookMu.RUnlock()
-			if h == nil {
-				return nil
-			}
-			var protectErr error
-			if ctrlErr := conn.Control(func(fd uintptr) {
-				protectErr = h.ProtectFD(int32(fd))
-			}); ctrlErr != nil {
-				return ctrlErr
-			}
-			return protectErr
-		})
+		internet.UseAlternativeSystemDialer(&protectedSystemDialer{})
 	})
+}
+
+func clearTunnelProtectController() {
+	protectHookMu.Lock()
+	tunnelProtectHook = nil
+	protectHookMu.Unlock()
+}
+
+func currentProtectHooks() (engine.PlatformHooks, engine.HostResolver) {
+	protectHookMu.RLock()
+	th := tunnelProtectHook
+	fh := fallbackProtectHook
+	protectHookMu.RUnlock()
+
+	h := th
+	if h == nil {
+		h = fh
+	}
+	var resolver engine.HostResolver
+	if r, ok := th.(engine.HostResolver); ok && r != nil {
+		resolver = r
+	} else if r, ok := fh.(engine.HostResolver); ok && r != nil {
+		resolver = r
+	}
+	return h, resolver
+}
+
+func isFakeIPv4(ip net.IP) bool {
+	if ip4 := ip.To4(); ip4 != nil {
+		addr, ok := netip.AddrFromSlice(ip4)
+		return ok && fakeIPv4Prefix.Contains(addr)
+	}
+	return false
+}
+
+// protectedSystemDialer replaces Xray's DefaultSystemDialer so outbound sockets
+// always bypass TUN via ProtectFD and resolve hostnames strictly on the physical
+// network via HostResolver (preventing Android netd FakeIP feedback loops when
+// the VPN app's own UID stays included in the tunnel).
+type protectedSystemDialer struct{}
+
+func (d *protectedSystemDialer) DestIpAddress() net.IP {
+	return nil
+}
+
+func (d *protectedSystemDialer) resolveCandidates(ctx context.Context, dest xnet.Destination, resolver engine.HostResolver) ([]net.IP, error) {
+	if dest.Address.Family().IsIP() {
+		ip := dest.Address.IP()
+		if isFakeIPv4(ip) {
+			return nil, fmt.Errorf("refusing to dial FakeIP %s directly", ip.String())
+		}
+		return []net.IP{ip}, nil
+	}
+	if !dest.Address.Family().IsDomain() {
+		return nil, fmt.Errorf("unsupported destination address %v", dest.Address)
+	}
+	domain := dest.Address.Domain()
+	var v4, v6 []net.IP
+	addCandidate := func(ip net.IP) {
+		if ip == nil || isFakeIPv4(ip) {
+			return
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			v4 = append(v4, ip4)
+		} else {
+			v6 = append(v6, ip)
+		}
+	}
+
+	if resolver != nil {
+		rawIPs, err := resolver.ResolveHost(domain)
+		if err != nil {
+			return nil, fmt.Errorf("physical DNS resolution failed for %s: %w", domain, err)
+		}
+		for _, raw := range rawIPs {
+			addCandidate(net.ParseIP(strings.TrimSpace(raw)))
+		}
+	} else {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, domain)
+		if err != nil {
+			return nil, fmt.Errorf("system DNS resolution failed for %s: %w", domain, err)
+		}
+		for _, a := range addrs {
+			addCandidate(a.IP)
+		}
+	}
+
+	candidates := append(v4, v6...)
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("no routable non-FakeIP address for %s", domain)
+	}
+	if len(candidates) > 4 {
+		candidates = candidates[:4]
+	}
+	return candidates, nil
+}
+
+func (d *protectedSystemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, _ *internet.SocketConfig) (net.Conn, error) {
+	h, resolver := currentProtectHooks()
+	candidates, err := d.resolveCandidates(ctx, dest, resolver)
+	if err != nil {
+		return nil, err
+	}
+
+	ctrl := func(_, _ string, conn syscall.RawConn) error {
+		if h == nil {
+			return nil
+		}
+		var protectErr error
+		if ctrlErr := conn.Control(func(fd uintptr) {
+			protectErr = h.ProtectFD(int32(fd))
+		}); ctrlErr != nil {
+			return ctrlErr
+		}
+		return protectErr
+	}
+
+	if dest.Network == xnet.Network_UDP {
+		targetIP := candidates[0]
+		udpDest := &net.UDPAddr{IP: targetIP, Port: int(dest.Port)}
+		bindAddr := "0.0.0.0:0"
+		if targetIP.To4() == nil {
+			bindAddr = "[::]:0"
+		}
+		if src != nil && src.Family().IsIP() {
+			bindAddr = net.JoinHostPort(src.IP().String(), "0")
+		}
+		lc := net.ListenConfig{Control: ctrl}
+		pc, err := lc.ListenPacket(ctx, "udp", bindAddr)
+		if err != nil {
+			return nil, err
+		}
+		return &internet.PacketConnWrapper{
+			PacketConn: pc,
+			Dest:       udpDest,
+		}, nil
+	}
+
+	var localAddr net.Addr
+	if src != nil && src.Family().IsIP() {
+		localAddr = &net.TCPAddr{IP: src.IP(), Port: 0}
+	}
+	dialer := &net.Dialer{
+		Timeout:   16 * time.Second,
+		LocalAddr: localAddr,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     45 * time.Second,
+			Interval: 45 * time.Second,
+			Count:    -1,
+		},
+		Control: ctrl,
+	}
+
+	var lastErr error
+	for _, ip := range candidates {
+		addr := net.JoinHostPort(ip.String(), strconv.Itoa(int(dest.Port)))
+		conn, dialErr := dialer.DialContext(ctx, "tcp", addr)
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
 }
 
 type Engine struct {
@@ -178,7 +337,7 @@ func (e *Engine) Start(ctx context.Context, tunDev engine.TunDevice, cfg engine.
 	if hooks != nil {
 		hooks.OnStageChanged(engine.StageEstablishingTUN)
 	}
-	installGlobalProtectController(hooks)
+	installGlobalProtectController(hooks, true)
 
 	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(rawJSON))
 	clear(rawJSON)
@@ -285,6 +444,7 @@ func (e *Engine) Stop() error {
 			firstErr = err
 		}
 	}
+	clearTunnelProtectController()
 	return firstErr
 }
 
@@ -352,7 +512,7 @@ func startEphemeralXray(outbound engine.OutboundSpec, hooks engine.PlatformHooks
 	if err != nil {
 		return nil, err
 	}
-	installGlobalProtectController(hooks)
+	installGlobalProtectController(hooks, false)
 	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
 	clear(raw)
 	if err != nil {

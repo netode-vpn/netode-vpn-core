@@ -136,6 +136,13 @@ type PlatformHooks interface {
 	OnStageChanged(stage ConnectStage)
 }
 
+// HostResolver may optionally be implemented by PlatformHooks to resolve hostnames
+// strictly over the active physical network (e.g. Android Network.getAllByName),
+// bypassing VPN TUN FakeIP DNS when the VPN app's own UID stays included in the tunnel.
+type HostResolver interface {
+	ResolveHost(host string) ([]string, error)
+}
+
 // Engine is the unified abstraction over sing-box (GPLv3) and Xray-core (MPL-2.0).
 //
 // Invariants:

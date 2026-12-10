@@ -12,6 +12,8 @@ import org.json.JSONObject
 import xyz.netode.netapi.Netapi
 import xyz.netode.netapi.TunnelPlatform
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.security.KeyStore
 import java.util.Base64
 import java.util.Collections
@@ -187,6 +189,10 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
             val platformBridge = object : TunnelPlatform {
                 override fun protectFD(fd: Int) {
                     if (!service.protect(fd)) throw IOException("Socket protection failed")
+                    val net = selectedNetwork ?: return
+                    ParcelFileDescriptor.fromFd(fd).use { dup ->
+                        net.bindSocket(dup.fileDescriptor)
+                    }
                 }
 
                 override fun bindCurrentFD(fd: Int) {
@@ -195,6 +201,23 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
                     ParcelFileDescriptor.fromFd(fd).use { dup ->
                         net.bindSocket(dup.fileDescriptor)
                     }
+                }
+
+                override fun resolveHost(host: String): String {
+                    val net = selectedNetwork ?: throw IOException("Physical network unavailable")
+                    val addrs = net.getAllByName(host)
+                    val v4 = addrs.filterIsInstance<Inet4Address>()
+                        .filter { addr ->
+                            val b = addr.address
+                            // Never return FakeIP (198.18.0.0/15) back into outbound dialer.
+                            !((b[0].toInt() and 0xFF) == 198 && (b[1].toInt() and 0xFE) == 18)
+                        }
+                        .mapNotNull { it.hostAddress }
+                    val v6 = addrs.filterIsInstance<Inet6Address>()
+                        .mapNotNull { it.hostAddress?.substringBefore('%') }
+                    val resolved = if (v4.isNotEmpty()) v4 + v6 else v6
+                    if (resolved.isEmpty()) throw IOException("No routable non-FakeIP address for $host")
+                    return resolved.joinToString(",")
                 }
 
                 override fun systemCertificatesPEM(): String = systemCAs
@@ -233,6 +256,33 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
     }
 
     @Suppress("DEPRECATION")
+    private fun pickBestPhysicalNetwork(
+        cm: ConnectivityManager,
+        previousPhysical: Network?,
+    ): Network? {
+        fun isPhysical(c: NetworkCapabilities?): Boolean =
+            c != null && !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+        fun isValidated(c: NetworkCapabilities?): Boolean =
+            isPhysical(c) && c!!.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+
+        fun isWifiOrEth(c: NetworkCapabilities?): Boolean =
+            c != null && (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+
+        val preferred = listOfNotNull(cm.activeNetwork, previousPhysical)
+        preferred.firstOrNull { isValidated(cm.getNetworkCapabilities(it)) }?.let { return it }
+
+        val all = cm.allNetworks.toList()
+        all.firstOrNull { val c = cm.getNetworkCapabilities(it); isValidated(c) && isWifiOrEth(c) }?.let { return it }
+        all.firstOrNull { isValidated(cm.getNetworkCapabilities(it)) }?.let { return it }
+        preferred.firstOrNull { isPhysical(cm.getNetworkCapabilities(it)) }?.let { return it }
+        all.firstOrNull { val c = cm.getNetworkCapabilities(it); isPhysical(c) && isWifiOrEth(c) }?.let { return it }
+        return all.firstOrNull { isPhysical(cm.getNetworkCapabilities(it)) }
+    }
+
+    @Suppress("DEPRECATION")
     private fun preparePhysicalNetwork(
         service: NetodeVpnService,
         previousPhysical: Network?,
@@ -245,26 +295,36 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
         networkThread = thread
         val handler = Handler(thread.looper)
 
+        fun refreshSelected(candidate: Network? = null) {
+            val best = pickBestPhysicalNetwork(cm, previousPhysical) ?: candidate
+            if (best != null && best != selectedNetwork) {
+                selectedNetwork = best
+                service.setUnderlyingNetworks(arrayOf(best))
+            }
+            if (selectedNetwork != null) ready.countDown()
+        }
+
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val caps = cm.getNetworkCapabilities(network) ?: return
                 if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                     caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 ) {
-                    selectedNetwork = network
-                    service.setUnderlyingNetworks(arrayOf(network))
-                    ready.countDown()
+                    refreshSelected(network)
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) {
+                    refreshSelected(network)
                 }
             }
 
             override fun onLost(network: Network) {
                 if (selectedNetwork == network) {
-                    val replacement = cm.allNetworks.firstOrNull { candidate ->
-                        candidate != network && cm.getNetworkCapabilities(candidate)?.let { c ->
-                            !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                        } == true
-                    }
+                    val replacement = pickBestPhysicalNetwork(cm, null)?.takeIf { it != network }
                     selectedNetwork = replacement
                     service.setUnderlyingNetworks(replacement?.let { arrayOf(it) } ?: emptyArray())
                 }
@@ -280,17 +340,7 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
         if (Build.VERSION.SDK_INT >= 31) cm.registerBestMatchingNetworkCallback(req, callback, handler)
         else cm.requestNetwork(req, callback, handler)
 
-        val existing = previousPhysical?.takeIf { candidate ->
-            cm.getNetworkCapabilities(candidate)?.let { c ->
-                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            } == true
-        } ?: cm.allNetworks.firstOrNull { candidate ->
-            cm.getNetworkCapabilities(candidate)?.let { c ->
-                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            } == true
-        }
+        val existing = pickBestPhysicalNetwork(cm, previousPhysical)
         if (existing != null) {
             selectedNetwork = existing
             ready.countDown()

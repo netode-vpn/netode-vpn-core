@@ -8,13 +8,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/miekg/dns"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 	"netode.local/netcore/common/routing"
 	"netode.local/netcore/engine"
 )
@@ -228,5 +232,80 @@ func TestXrayComposeConfigAllProtocolsLoadIntoRealCore(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type fakePhysicalHooks struct {
+	protected atomic.Int32
+	resolved  atomic.Int32
+	ips       []string
+}
+
+func (h *fakePhysicalHooks) ProtectFD(int32) error            { h.protected.Add(1); return nil }
+func (h *fakePhysicalHooks) BindCurrentFD(int32) error        { return nil }
+func (h *fakePhysicalHooks) SystemCertificatesPEM() string    { return "" }
+func (h *fakePhysicalHooks) OnStageChanged(engine.ConnectStage) {}
+func (h *fakePhysicalHooks) ResolveHost(string) ([]string, error) {
+	h.resolved.Add(1)
+	return h.ips, nil
+}
+
+func TestXrayProtectedSystemDialerResolvesPhysicallyAndBlocksFakeIP(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			_, _ = conn.Write([]byte("OK"))
+			_ = conn.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	// 1) Physical resolver returns FakeIP first, then real loopback IP; dialer must skip FakeIP and dial 127.0.0.1.
+	hooks := &fakePhysicalHooks{ips: []string{"198.18.39.14", "127.0.0.1"}}
+	installGlobalProtectController(hooks, true)
+	defer clearTunnelProtectController()
+
+	conn, err := internet.DialSystem(context.Background(), xnet.TCPDestination(xnet.DomainAddress("proxy.invalid"), xnet.Port(port)), nil)
+	if err != nil {
+		t.Fatalf("DialSystem through HostResolver failed: %v", err)
+	}
+	defer conn.Close()
+	buf := make([]byte, 2)
+	if _, err := conn.Read(buf); err != nil || string(buf) != "OK" {
+		t.Fatalf("unexpected payload %q err=%v", string(buf), err)
+	}
+	if hooks.resolved.Load() == 0 {
+		t.Fatal("expected HostResolver.ResolveHost to be called for domain destination")
+	}
+	if hooks.protected.Load() == 0 {
+		t.Fatal("expected ProtectFD to be called on dialed TCP socket")
+	}
+
+	// 2) Direct FakeIP destination must always be refused (never loops into physical interface).
+	if _, err := internet.DialSystem(context.Background(), xnet.TCPDestination(xnet.ParseAddress("198.18.39.14"), 443), nil); err == nil {
+		t.Fatal("expected direct FakeIP dial to be rejected")
+	}
+
+	// 3) Resolver returning ONLY FakeIP must be refused.
+	onlyFake := &fakePhysicalHooks{ips: []string{"198.18.39.14"}}
+	installGlobalProtectController(onlyFake, true)
+	if _, err := internet.DialSystem(context.Background(), xnet.TCPDestination(xnet.DomainAddress("poisoned.invalid"), 443), nil); err == nil {
+		t.Fatal("expected FakeIP-only HostResolver output to be rejected")
+	}
+
+	// 4) UDP dial must also resolve via HostResolver and protect socket.
+	installGlobalProtectController(hooks, true)
+	udpConn, err := internet.DialSystem(context.Background(), xnet.UDPDestination(xnet.DomainAddress("udp-proxy.invalid"), 51820), nil)
+	if err != nil {
+		t.Fatalf("UDP DialSystem through HostResolver failed: %v", err)
+	}
+	defer udpConn.Close()
+	if !strings.HasPrefix(udpConn.RemoteAddr().String(), "127.0.0.1:") {
+		t.Fatalf("expected UDP dest 127.0.0.1:51820, got %s", udpConn.RemoteAddr().String())
 	}
 }

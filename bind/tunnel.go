@@ -22,6 +22,7 @@ import (
 type TunnelPlatform interface {
 	ProtectFD(fd int32) error
 	BindCurrentFD(fd int32) error
+	ResolveHost(host string) (string, error)
 	SystemCertificatesPEM() string
 	OnStageChanged(stage string)
 }
@@ -42,6 +43,27 @@ func (h tunnelPlatformHooks) BindCurrentFD(fd int32) error {
 		return nil
 	}
 	return h.platform.BindCurrentFD(fd)
+}
+
+func (h tunnelPlatformHooks) ResolveHost(host string) ([]string, error) {
+	if h.platform == nil {
+		return nil, errors.New("physical host resolver unavailable")
+	}
+	raw, err := h.platform.ResolveHost(host)
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty physical host resolution result")
+	}
+	return out, nil
 }
 
 func (h tunnelPlatformHooks) SystemCertificatesPEM() string {
