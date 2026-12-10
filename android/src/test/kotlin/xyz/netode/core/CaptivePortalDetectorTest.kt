@@ -42,6 +42,28 @@ class CaptivePortalDetectorTest {
         assertFalse(lost.snapshot.detected)
     }
 
+    @Test fun validatedPrimaryNetworkSuppressesSecondaryCellularPortal() {
+        val sm = CaptivePortalStateMachine()
+        // Active Wi-Fi (243) is validated, while idle prepaid SIM (101) reports CAPTIVE_PORTAL
+        val wifiOk = sm.onCapabilities(243L, hasCaptivePortal = false, isValidated = true)
+        assertFalse(wifiOk.snapshot.detected)
+
+        val simPortal = sm.onCapabilities(101L, hasCaptivePortal = true, isValidated = false, rawUrl = "http://odatos.telcel.com/zbalance/")
+        assertFalse(simPortal.newlyDetected)
+        assertFalse(simPortal.snapshot.detected)
+
+        // If Wi-Fi drops, the remaining cellular captive portal becomes active
+        val wifiDropped = sm.onNetworkLost(243L)
+        assertTrue(wifiDropped.newlyDetected)
+        assertTrue(wifiDropped.snapshot.detected)
+        assertEquals("http://odatos.telcel.com/zbalance/", wifiDropped.snapshot.url)
+
+        // Once Wi-Fi reconnects and validates again, captive portal clears immediately
+        val wifiBack = sm.onCapabilities(244L, hasCaptivePortal = false, isValidated = true)
+        assertTrue(wifiBack.cleared)
+        assertFalse(wifiBack.snapshot.detected)
+    }
+
     @Test fun portalUrlValidationRejectsDangerousSchemesAndControlChars() {
         assertEquals("https://portal.example.org/auth?next=1", CaptivePortalStateMachine.validatePortalUrl("https://portal.example.org/auth?next=1"))
         assertEquals("http://192.168.1.1/login", CaptivePortalStateMachine.validatePortalUrl("  http://192.168.1.1/login  "))

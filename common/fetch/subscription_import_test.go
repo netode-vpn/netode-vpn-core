@@ -47,3 +47,24 @@ func TestSubscriptionDownloadRejectsLocalSourcesBeforeOpeningSocket(t *testing.T
 		}
 	}
 }
+
+func TestDecodeProfileTitleHandlesBase64AndRejectsUnsafeTitles(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"base64:TmV0b2RlIFZQTg==", "Netode VPN"},
+		{"BASE64:TmV0b2RlIFZQTg", "Netode VPN"},
+		{"base64:" + base64.StdEncoding.EncodeToString([]byte("Мой VPN")), "Мой VPN"},
+		{"  Plain Title  ", "Plain Title"},
+		{"base64:!!!not-base64!!!", ""},
+		{"base64:" + base64.StdEncoding.EncodeToString([]byte("bad\ntitle")), ""},
+		{"base64:" + base64.StdEncoding.EncodeToString([]byte("bidi\u202Eattack")), ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := decodeProfileTitle(tc.in); got != tc.want {
+			t.Errorf("decodeProfileTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

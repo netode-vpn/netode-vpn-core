@@ -53,8 +53,18 @@ internal object CoreClassicImport {
             if (raw.isEmpty()) StoreData(JSONObject(), "", 0, false)
             else {
                 val root = JSONObject(String(raw, Charsets.UTF_8))
+                val profiles = root.optJSONObject("profiles") ?: JSONObject()
+                val keys = profiles.keys()
+                while (keys.hasNext()) {
+                    val summary = profiles.optJSONObject(keys.next())?.optJSONObject("summary") ?: continue
+                    val rawTitle = summary.optString("title", "")
+                    if (rawTitle.startsWith("base64:", ignoreCase = true)) {
+                        val decoded = decodeProfileTitle(rawTitle)
+                        if (decoded.isNotEmpty()) summary.put("title", decoded) else summary.remove("title")
+                    }
+                }
                 StoreData(
-                    profiles = root.optJSONObject("profiles") ?: JSONObject(),
+                    profiles = profiles,
                     activeProfileId = root.optString("active_profile_id", ""),
                     activeServerIndex = root.optInt("active_server_index", 0),
                     recoveryDesired = root.optBoolean("recovery_desired", false),
@@ -308,6 +318,22 @@ internal object CoreClassicImport {
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).setPeriodic(3600000L).build())
     }
 
+    private fun decodeProfileTitle(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        val candidate = if (trimmed.startsWith("base64:", ignoreCase = true)) {
+            val encoded = trimmed.substring(7).trim()
+            if (encoded.isEmpty() || encoded.length > 512) return ""
+            val bytes = runCatching { Base64.decode(encoded, Base64.DEFAULT) }
+                .recoverCatching { Base64.decode(encoded, Base64.URL_SAFE) }
+                .getOrNull() ?: return ""
+            String(bytes, Charsets.UTF_8).trim()
+        } else trimmed
+        if (candidate.length !in 1..80) return ""
+        if (candidate.any { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }) return ""
+        return candidate
+    }
+
     private fun write(block: () -> JSONObject): JSONObject {
         check(busy.compareAndSet(false, true)) { "CLASSIC_IMPORT_BUSY" }
         try { return block() }
@@ -344,7 +370,7 @@ internal object CoreClassicImport {
             if (intervalHours != null) summary.put("interval_hours", intervalHours.coerceIn(1, 720))
             val existingRecord = data.profiles.optJSONObject(id)
             val titleOverride = existingRecord?.optString("title_override").orEmpty()
-            val title = titleOverride.ifEmpty { headers.optString("title").trim() }
+            val title = titleOverride.ifEmpty { decodeProfileTitle(headers.optString("title")) }
             if (title.length in 1..80 && title.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() })
                 summary.put("title", title)
             val usage = JSONObject()

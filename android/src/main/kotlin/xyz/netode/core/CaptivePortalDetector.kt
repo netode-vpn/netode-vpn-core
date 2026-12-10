@@ -31,6 +31,7 @@ internal data class CaptivePortalTransition(
 internal class CaptivePortalStateMachine {
     private val lock = Any()
     private val portalNetworks = linkedMapOf<Long, String>()
+    private val validatedNetworks = linkedSetOf<Long>()
     private var current = CaptivePortalSnapshot()
 
     fun current(): CaptivePortalSnapshot = synchronized(lock) { current }
@@ -42,10 +43,16 @@ internal class CaptivePortalStateMachine {
         rawUrl: String? = null,
     ): CaptivePortalTransition = synchronized(lock) {
         val wasDetected = current.detected
-        if (hasCaptivePortal && !isValidated) {
-            portalNetworks[networkHandle] = validatePortalUrl(rawUrl)
-        } else {
+        if (isValidated) {
+            validatedNetworks.add(networkHandle)
             portalNetworks.remove(networkHandle)
+        } else {
+            validatedNetworks.remove(networkHandle)
+            if (hasCaptivePortal) {
+                portalNetworks[networkHandle] = validatePortalUrl(rawUrl)
+            } else {
+                portalNetworks.remove(networkHandle)
+            }
         }
         rebuildLocked(wasDetected)
     }
@@ -61,18 +68,20 @@ internal class CaptivePortalStateMachine {
     fun onNetworkLost(networkHandle: Long): CaptivePortalTransition = synchronized(lock) {
         val wasDetected = current.detected
         portalNetworks.remove(networkHandle)
+        validatedNetworks.remove(networkHandle)
         rebuildLocked(wasDetected)
     }
 
     fun reset(): CaptivePortalTransition = synchronized(lock) {
         val wasDetected = current.detected
         portalNetworks.clear()
+        validatedNetworks.clear()
         current = CaptivePortalSnapshot()
         CaptivePortalTransition(current, newlyDetected = false, cleared = wasDetected)
     }
 
     private fun rebuildLocked(wasDetected: Boolean): CaptivePortalTransition {
-        val first = portalNetworks.entries.firstOrNull()
+        val first = if (validatedNetworks.isEmpty()) portalNetworks.entries.firstOrNull() else null
         current = if (first != null) {
             CaptivePortalSnapshot(detected = true, url = first.value, networkHandle = first.key)
         } else {

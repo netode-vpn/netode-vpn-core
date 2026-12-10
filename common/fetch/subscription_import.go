@@ -2,6 +2,7 @@ package fetch
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const MaxSubscriptionBytes = 512 * 1024
@@ -163,6 +166,49 @@ func DownloadSubscription(ctx context.Context, source string, allowHTTP bool, pr
 	if err != nil || len(body) == 0 || len(body) > MaxSubscriptionBytes {
 		return SubscriptionDownload{}, ErrSubscriptionDownload
 	}
-	return SubscriptionDownload{body, res.Header.Get("profile-title"), res.Header.Get("profile-update-interval"),
+	return SubscriptionDownload{body, decodeProfileTitle(res.Header.Get("profile-title")), res.Header.Get("profile-update-interval"),
 		res.Header.Get("subscription-userinfo")}, nil
+}
+
+// decodeProfileTitle normalizes the subscription profile-title header, including
+// the standard "base64:<payload>" encoding emitted by panels such as Marzneshin.
+func decodeProfileTitle(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if len(trimmed) >= 7 && strings.EqualFold(trimmed[:7], "base64:") {
+		encoded := strings.TrimSpace(trimmed[7:])
+		if encoded == "" || len(encoded) > 512 {
+			return ""
+		}
+		var decoded []byte
+		var ok bool
+		for _, enc := range []*base64.Encoding{
+			base64.StdEncoding,
+			base64.RawStdEncoding,
+			base64.URLEncoding,
+			base64.RawURLEncoding,
+		} {
+			if out, err := enc.DecodeString(encoded); err == nil && utf8.Valid(out) {
+				decoded = out
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return ""
+		}
+		candidate = strings.TrimSpace(string(decoded))
+	}
+	if candidate == "" || utf8.RuneCountInString(candidate) > 80 {
+		return ""
+	}
+	for _, r := range candidate {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ""
+		}
+	}
+	return candidate
 }
