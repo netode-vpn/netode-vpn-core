@@ -154,7 +154,7 @@ internal object CoreSession {
         }
     }
     fun googleChallenge(context: Context, linking: Boolean = false, closing: Boolean = false): JSONObject = synchronized(jobs) {
-        check(BuildConfig.DEBUG && CoreRuntime.configured()) { "TRUST_UNCONFIGURED" }
+        check(CoreRuntime.configured()) { "TRUST_UNCONFIGURED" }
         check(current == null) { "SESSION_BUSY" }
         initialize(context).googleChallenge(linking, closing)
     }
