@@ -796,6 +796,7 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	}
 	if r.Operation == "account_info" {
 		req.Header.Set("X-Netode-Password-Change", "1")
+		req.Header.Set("X-Netode-Account-Links", "1")
 	}
 	if r.Operation == "profile" {
 		if r.EngineName != "" {

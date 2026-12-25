@@ -40,13 +40,15 @@ internal class ThroughputCalculator {
     }
 }
 
-/** Polls UID traffic counters every second while TUN is connected. */
+/** Polls UID traffic counters every second while TUN is connected, with short rolling smoothing. */
 internal class TrafficStatsMonitor(
     private val handler: Handler,
     private val onThroughput: (uplinkBps: Long, downlinkBps: Long) -> Unit,
 ) {
     private val calculator = ThroughputCalculator()
     private val uid = Process.myUid()
+    private val windowUp = ArrayDeque<Long>(3)
+    private val windowDown = ArrayDeque<Long>(3)
     private var active = false
 
     private val tick = object : Runnable {
@@ -55,7 +57,13 @@ internal class TrafficStatsMonitor(
             val tx = readTxBytes()
             val rx = readRxBytes()
             val (up, down) = calculator.sample(tx, rx, SystemClock.elapsedRealtime())
-            onThroughput(up, down)
+            if (windowUp.size >= 3) windowUp.removeFirst()
+            if (windowDown.size >= 3) windowDown.removeFirst()
+            windowUp.addLast(up)
+            windowDown.addLast(down)
+            val smoothUp = if (windowUp.isEmpty()) 0L else windowUp.sum() / windowUp.size
+            val smoothDown = if (windowDown.isEmpty()) 0L else windowDown.sum() / windowDown.size
+            onThroughput(smoothUp, smoothDown)
             if (active) handler.postDelayed(this, 1_000L)
         }
     }
@@ -80,6 +88,8 @@ internal class TrafficStatsMonitor(
     fun stop() {
         active = false
         handler.removeCallbacks(tick)
+        windowUp.clear()
+        windowDown.clear()
         calculator.reset()
         onThroughput(0L, 0L)
     }

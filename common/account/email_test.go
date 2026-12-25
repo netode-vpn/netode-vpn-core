@@ -92,3 +92,21 @@ func TestPasswordChangeSnapshotAndReceipt(t *testing.T) {
 		t.Fatal("unexpected password change status accepted")
 	}
 }
+
+func TestAccountLinksSnapshotValidation(t *testing.T) {
+	thumb := strings.Repeat("A", 43)
+	s := snapshot()
+	s["password_change_available"] = true
+	s["google_linked"] = true
+	s["telegram_linked"] = false
+	raw, _ := json.Marshal(s)
+	v, err := Decode(raw, "1", thumb, testNow)
+	if err != nil || !v.GoogleLinked || v.TelegramLinked || !v.PasswordChangeAvailable {
+		t.Fatalf("account links snapshot rejected: err=%v v=%+v", err, v)
+	}
+	s["google_linked"] = nil
+	raw, _ = json.Marshal(s)
+	if _, err := Decode(raw, "1", thumb, testNow); err == nil {
+		t.Fatal("null google_linked accepted")
+	}
+}

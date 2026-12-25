@@ -456,8 +456,11 @@ class ControlService : Service() {
                     }
                 }
                 else -> {
-                    if (request.getString("op") == "clear_profile") CoreFetch.cancelAll()
                     val op = request.getString("op")
+                    if (op in READ_ONLY_STATE_OPS) {
+                        return CoreRuntime.query(raw).getJSONObject("response").toString().toByteArray()
+                    }
+                    if (op == "clear_profile") CoreFetch.cancelAll()
                     val action = { CoreRuntime.transaction(raw).getJSONObject("response") }
                     val result = when (op) {
                         "install_trust", "rotate_root", "install_bootstrap", "install_metadata" -> CoreSession.trustMutation(action)
@@ -465,14 +468,13 @@ class ControlService : Service() {
                         "set_server_preferences" -> { CoreServers.cancelAll(); action() }
                         else -> action()
                     }
-                    if (result.getString("code") == "OK" && request.getString("op") in setOf("install_trust", "rotate_root", "install_bootstrap", "install_metadata")) CoreFetch.cancelAll()
-                    if (result.getString("code") == "OK" && request.getString("op") in setOf("install_trust", "rotate_root", "install_metadata")) CoreServers.cancelAll()
+                    if (result.getString("code") == "OK" && op in setOf("install_trust", "rotate_root", "install_bootstrap", "install_metadata")) CoreFetch.cancelAll()
+                    if (result.getString("code") == "OK" && op in setOf("install_trust", "rotate_root", "install_metadata")) CoreServers.cancelAll()
                     if (CoreStatus.savedProfileActive || CoreStatus.savedStartPending) {
-                        val currentOp = request.getString("op")
-                        var stop = currentOp == "clear_profile"
-                        if (currentOp in setOf("install_trust", "install_metadata")) {
+                        var stop = op == "clear_profile"
+                        if (op in setOf("install_trust", "install_metadata")) {
                             try {
-                                CoreRuntime.transaction(
+                                CoreRuntime.query(
                                     JSONObject().put("v", 2).put("id", "check-revocation")
                                         .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray(),
                                 )
@@ -491,4 +493,20 @@ class ControlService : Service() {
 
     private fun response(code: String): ByteArray =
         JSONObject().put("v", 1).put("code", code).toString().toByteArray(Charsets.UTF_8)
+
+    companion object {
+        private val READ_ONLY_STATE_OPS = setOf(
+            "profile_status",
+            "metadata_status",
+            "bootstrap_status",
+            "profile_expiry_status",
+            "session_selection_status",
+            "app_update_status",
+            "app_update_policy_status",
+            "routing_preset_policy",
+            "routing_preset_status",
+            "expert_settings_status",
+            "telemetry_status",
+        )
+    }
 }

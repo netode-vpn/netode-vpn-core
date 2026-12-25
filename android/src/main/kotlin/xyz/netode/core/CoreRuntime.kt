@@ -16,18 +16,40 @@ import java.io.IOException
 internal object CoreRuntime {
     private val lock = Mutex()
     private var store: CoreSecureStore? = null
+    private var stateCache: ByteArray? = null
     private var application: Context? = null
     @Volatile private var releaseRoot: ByteArray? = null
     private val debugRoot = """{"v":1,"type":"root","version":1,"expires_at":2051222400,"threshold":2,"keys":[{"id":"lab-root-a","public_key":"XiEsCYDks5_AlyETSqAhCTdO39JgwNPQPLUByNZUV6k"},{"id":"lab-root-b","public_key":"F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4"},{"id":"lab-root-c","public_key":"6yzxO_euOl9hQWih-wknLTl3HsS4UjcngV5GbK-O4WM"}]}"""
     private val debugScope = """{"account_scope":"lab-account","device_key_thumbprint":"BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc","profile_variant":"singbox-v1"}"""
+
+    private fun replaceStateCache(next: ByteArray) {
+        stateCache?.fill(0)
+        stateCache = next.copyOf()
+    }
+
+    private suspend fun readStateBytes(): ByteArray {
+        val cached = stateCache
+        if (cached != null) return cached.copyOf()
+        val loaded = store!!.read()
+        replaceStateCache(loaded)
+        return loaded
+    }
+
+    private suspend fun updateStateBytes(transform: (ByteArray) -> ByteArray): ByteArray {
+        val saved = store!!.update(transform)
+        replaceStateCache(saved)
+        return saved
+    }
 
     fun initialize(context: Context) = runBlocking { lock.withLock {
         if (application == null) {
             check(Process.myUid() == context.applicationInfo.uid)
             application = context.applicationContext
             store = CoreSecureStore(context.applicationContext, context.noBackupFilesDir.resolve("core/state.bin"))
+            stateCache?.fill(0)
+            stateCache = null
             if (BuildConfig.DEBUG) {
-                val raw = store!!.update { prior ->
+                val raw = updateStateBytes { prior ->
                     if (prior.isNotEmpty()) prior else {
                         // Immutable DEBUG asset, never a path/seed supplied over IPC or network.
                         val seed=context.assets.open("netode/metadata-seed.json").use {it.readBytes()}
@@ -49,7 +71,7 @@ internal object CoreRuntime {
     private suspend fun loadReleaseTrust(context: Context) {
         val root = ReleaseTrust.readAsset(context.assets.open("netode/root.json"), 8192)
         ReleaseTrust.checkRoot(root, BuildConfig.RELEASE_ROOT_SHA256)
-        val saved = store!!.update { previous ->
+        val saved = updateStateBytes { previous ->
             ReleaseTrust.startupState(previous) {
                 val seed = ReleaseTrust.readAsset(context.assets.open("netode/metadata-seed.json"), 256 * 1024)
                 try { Netapi.seedMetadata(seed, root, clock()) } finally { seed.fill(0) }
@@ -67,14 +89,14 @@ internal object CoreRuntime {
 
     fun isNetodeSubscription(source: String): Boolean = runBlocking { lock.withLock {
         if (!configured()) return@withLock false
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { Netapi.isNetodeSubscription(raw, pinnedRoot(), clock(), source) }
         finally { raw.fill(0) }
     } }
     internal fun debugPinnedRoot(): ByteArray {check(BuildConfig.DEBUG);return debugRoot.toByteArray()}
     fun newMetadata(platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.MetadataSession = runBlocking { lock.withLock {
         check(metadataConfigured()) { "TRUST_UNCONFIGURED" }
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try {
             when {
                 BuildConfig.DEBUG -> Netapi.newMetadataSession(raw, pinnedRoot(), scope(raw), clock(), platform)
@@ -84,7 +106,7 @@ internal object CoreRuntime {
         }
         finally { raw.fill(0) }
     } }
-    fun metadataStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "metadata-status")
+    fun metadataStatus(): JSONObject = query(JSONObject().put("v", 2).put("id", "metadata-status")
         .put("op", "metadata_status").put("params", JSONObject()).toString().toByteArray())
         .getJSONObject("response").getJSONObject("data")
     @Suppress("DEPRECATION")
@@ -96,7 +118,7 @@ internal object CoreRuntime {
             .put("version_code", DirectAppUpdate.versionCode(installed))
         val request = JSONObject().put("v", 2).put("id", "update-policy-status")
             .put("op", "app_update_policy_status").put("params", target).toString().toByteArray()
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { transition(raw, request).getJSONObject("response").getJSONObject("data") }
         finally { raw.fill(0) }
     } }
@@ -105,7 +127,7 @@ internal object CoreRuntime {
         criticalUpdateStatus().optJSONObject("restriction")?.optString("feature") == "checkout_create"
     fun newFetch(request: ByteArray, platform: xyz.netode.netapi.FetchPlatform): xyz.netode.netapi.FetchSession = runBlocking { lock.withLock {
         check(configured()) { "TRUST_UNCONFIGURED" }
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { Netapi.newFetchSession(raw, request, pinnedRoot(), scope(raw), clock(), platform) }
         finally { raw.fill(0) }
     } }
@@ -120,12 +142,12 @@ internal object CoreRuntime {
         ?.takeIf { it.isNotEmpty() } ?: if (BuildConfig.DEBUG) debugScope.toByteArray()
         else """{"account_scope":"","device_key_thumbprint":"","profile_variant":""}""".toByteArray()
     fun currentTime(): Long = runBlocking { lock.withLock {
-        val raw=store!!.read()
+        val raw=readStateBytes()
         try { Netapi.coreTime(raw,pinnedRoot(),clock()) } finally { raw.fill(0) }
     } }
     fun newMobile(request: ByteArray, thumb: String, expected: ByteArray, platform: xyz.netode.netapi.MobilePlatform, realm: String="lab"): xyz.netode.netapi.MobileSession = runBlocking { lock.withLock {
         check(configured() && (BuildConfig.DEBUG || realm == "production")) { "TRUST_UNCONFIGURED" }
-        val raw=store!!.read()
+        val raw=readStateBytes()
         try { when(realm) {
             "staging"->Netapi.newStagingMobileSession(raw,request,pinnedRoot(),scope(raw),expected,clock(),thumb,platform)
             "production"->Netapi.newProductionMobileSession(raw,request,pinnedRoot(),scope(raw),expected,clock(),thumb,platform)
@@ -139,7 +161,7 @@ internal object CoreRuntime {
         val request=JSONObject().put("v",2).put("id","session-profile").put("op",if(selection==null) "install_profile" else "install_selected_profile")
             .put("params",params).toString().toByteArray()
         var code=""
-        val saved = store!!.update { old ->
+        val saved = updateStateBytes { old ->
             val before=scope(old)
             val prior=JSONObject(String(before,Charsets.UTF_8));val next=JSONObject(String(expected,Charsets.UTF_8))
             val changed=listOf("account_scope","device_key_thumbprint","profile_variant").any { prior.getString(it)!=next.getString(it) }
@@ -152,14 +174,14 @@ internal object CoreRuntime {
         code
     } }
     fun sessionSelectionReceipt(): JSONObject? {
-        val data=transaction(JSONObject().put("v",2).put("id","selection-receipt").put("op","session_selection_status")
+        val data=query(JSONObject().put("v",2).put("id","selection-receipt").put("op","session_selection_status")
             .put("params",JSONObject()).toString().toByteArray()).getJSONObject("response").getJSONObject("data")
         return if(data.isNull("selection")) null else data.getJSONObject("selection")
     }
     fun clearSessionProfile(guest: Boolean) {
         val cleared = runBlocking { lock.withLock {
             var changed = false
-            val saved = store!!.update { raw ->
+            val saved = updateStateBytes { raw ->
                 val current = JSONObject(String(scope(raw), Charsets.UTF_8))
                 if (current.getString("profile_variant").startsWith("singbox-guest-") != guest) raw.copyOf()
                 else {
@@ -186,10 +208,15 @@ internal object CoreRuntime {
         val raw = Netapi.coreTransaction(old, request, pinnedRoot(), expected, clock())
         try { return JSONObject(String(raw, Charsets.UTF_8)) } finally { raw.fill(0) }
     }
+    /** Read-only query over cached state without KeyStore re-encryption or disk fsync. */
+    fun query(request: ByteArray): JSONObject = runBlocking { lock.withLock {
+        val raw = readStateBytes()
+        try { transition(raw, request) } finally { raw.fill(0) }
+    } }
     fun transaction(request: ByteArray, cancelled: () -> Boolean = { false },
         validate: (JSONObject) -> Unit = {}): JSONObject = runBlocking { lock.withLock {
         var result: JSONObject? = null
-        val state = store!!.update { old ->
+        val state = updateStateBytes { old ->
             check(!cancelled()) { "START_CANCELLED" }
             val next = transition(old, request)
             validate(next)
@@ -208,12 +235,12 @@ internal object CoreRuntime {
             .put("params", JSONObject().put("endpoint_id", endpoint)).toString().toByteArray()
 
     fun previewStart(endpoint: String): String = runBlocking { lock.withLock {
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { transition(raw, startRequest(endpoint)).getString("config") } finally { raw.fill(0) }
     } }
 
     fun selectedRoutingPreset(): ByteArray = runBlocking { lock.withLock {
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { Netapi.selectedRoutingPreset(raw, pinnedRoot(), clock()) ?: byteArrayOf() }
         finally { raw.fill(0) }
     } }
@@ -240,7 +267,7 @@ internal object CoreRuntime {
             check(!cancelled()) { "START_CANCELLED" }
             // Record recovery intent atomically in encrypted state (matching singbox prepareStart).
             var updatedState: ByteArray? = null
-            store!!.update { old ->
+            updateStateBytes { old ->
                 check(!cancelled()) { "START_CANCELLED" }
                 val next = transition(old, startRequest(endpoint))
                 val stateBytes = next.getJSONObject("state").toString().toByteArray(Charsets.UTF_8)
@@ -267,7 +294,7 @@ internal object CoreRuntime {
             }
         }
     }
-    fun profileStatus(): JSONObject = transaction(JSONObject().put("v", 2).put("id", "service-profile")
+    fun profileStatus(): JSONObject = query(JSONObject().put("v", 2).put("id", "service-profile")
         .put("op", "profile_status").put("params", JSONObject()).toString().toByteArray())
         .getJSONObject("response").getJSONObject("data")
 
@@ -294,7 +321,7 @@ internal object CoreRuntime {
     }
 
     fun expiryStatus(): JSONObject = runBlocking { lock.withLock {
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try {
             val deadline = readDeadline(raw)
             if (deadline != null && deadline.now >= deadline.until) runCatching {
@@ -307,12 +334,12 @@ internal object CoreRuntime {
 
     fun deliverExpiry(extras: android.os.PersistableBundle, cancelled: () -> Boolean): Boolean = runBlocking { lock.withLock {
         if (cancelled()) return@withLock false
-        val raw = store!!.read()
+        val raw = readStateBytes()
         try { CoreSubscriptionExpiry.deliver(checkNotNull(application), readDeadline(raw), extras, cancelled) }
         finally { raw.fill(0) }
     } }
     fun newServerProbe(ids: ByteArray,connect: Boolean,preferFirst: Boolean,current: String,platform: xyz.netode.netapi.ProbePlatform): xyz.netode.netapi.ProbeSession=runBlocking {lock.withLock {
-        val raw=store!!.read()
+        val raw=readStateBytes()
         try {Netapi.newProbeSession(raw,pinnedRoot(),scope(raw),clock(),ids,connect,preferFirst,current,platform)} finally {raw.fill(0);ids.fill(0)}
     }}
     fun recoveryEndpoint(alwaysOn: Boolean): String {

@@ -22,6 +22,8 @@ type Snapshot struct {
 	Mail                    string `json:"mail_state"`
 	Trial                   bool   `json:"trial_offer_available"`
 	PasswordChangeAvailable bool   `json:"password_change_available,omitempty"`
+	GoogleLinked            bool   `json:"google_linked,omitempty"`
+	TelegramLinked          bool   `json:"telegram_linked,omitempty"`
 }
 
 type Receipt struct {
@@ -60,8 +62,11 @@ func binding(account, thumb, expectedAccount, expectedThumb string) bool {
 }
 func Decode(raw []byte, account, thumb string, now int64) (Snapshot, error) {
 	var v Snapshot
-	fields := []string{"v", "account_scope", "device_key_thumbprint", "observed_at", "email", "email_verified", "mail_state", "trial_offer_available"}
-	if !(exact(raw, fields...) || exact(raw, append(fields, "password_change_available")...)) || envelope.DecodeStrict(raw, &v) != nil || v.V != 1 || !binding(v.Account, v.Thumb, account, thumb) || v.Observed < 1 || v.Observed > 253402300799 || v.Observed > now+5 || v.Observed < now-300 || !mail(v.Mail) && v.Mail != "none" || v.Trial && !v.Verified {
+	base := []string{"v", "account_scope", "device_key_thumbprint", "observed_at", "email", "email_verified", "mail_state", "trial_offer_available"}
+	withPw := append(append([]string(nil), base...), "password_change_available")
+	withLinks := append(append([]string(nil), base...), "google_linked", "telegram_linked")
+	withPwAndLinks := append(append([]string(nil), withPw...), "google_linked", "telegram_linked")
+	if !(exact(raw, base...) || exact(raw, withPw...) || exact(raw, withLinks...) || exact(raw, withPwAndLinks...)) || envelope.DecodeStrict(raw, &v) != nil || v.V != 1 || !binding(v.Account, v.Thumb, account, thumb) || v.Observed < 1 || v.Observed > 253402300799 || v.Observed > now+5 || v.Observed < now-300 || !mail(v.Mail) && v.Mail != "none" || v.Trial && !v.Verified {
 		return v, ErrResponse
 	}
 	parts := strings.Split(v.Email, "@")

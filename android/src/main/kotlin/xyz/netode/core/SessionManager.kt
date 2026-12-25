@@ -102,7 +102,8 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             .put("trial",trial ?: JSONObject.NULL)
             .put("telegram_link_result", telegramLinkResult ?: JSONObject.NULL)
             .put("google_linked", account != null && !s.getBoolean("reauth") &&
-                s.optString("google_link_session").takeIf(String::isNotEmpty) == account.optString("session"))
+                (s.optString("google_link_session").takeIf(String::isNotEmpty) == account.optString("session") ||
+                    account.optBoolean("google_login_session")))
             .put("reauth_required",s.getBoolean("reauth")).put("pending_operation",if(s.isNull("pending")) JSONObject.NULL else s.getJSONObject("pending").getString("kind"))
             .put("key_security",identity.security)
             .put("retry_after_seconds",(s.getLong("cooldown")-now()).coerceIn(0L,86400L))
@@ -677,6 +678,7 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             val tokens=try { JSONObject(String(raw,Charsets.UTF_8)) } finally { raw.fill(0) }
             if(kind=="register")check(tokens.optBoolean("account_only")) {"SESSION_RESPONSE_REJECTED"}
             if(kind=="register"||t?.optBoolean("registered_here")==true)tokens.put("registered_here",true)
+            if(kind=="google"||t?.optBoolean("google_login_session")==true)tokens.put("google_login_session",true)
             if(kind=="telegram_code"||t?.optBoolean("telegram_code_session")==true)tokens.put("telegram_code_session",true)
             if(t?.optBoolean("telegram_approval_session")==true)tokens.put("telegram_approval_session",true)
             if(realm!="lab") tokens.put("realm",realm)
