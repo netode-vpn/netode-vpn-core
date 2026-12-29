@@ -72,7 +72,7 @@ func (c Client) runMetadata(ctx context.Context, paths []string) Result {
 						r.Code = contextCode(ctx)
 						return r
 					}
-					attempt, stop := context.WithTimeout(ctx, 4*time.Second)
+					attempt, stop := context.WithTimeout(ctx, 8*time.Second)
 					diagnostic := &TransferDiagnostic{}
 					body, status, retry, code := c.attemptTracked(attempt, Params{Operation: "metadata"}, path, node, edge, edge.Addresses[i], diagnostic)
 					stop()

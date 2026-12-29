@@ -22,6 +22,8 @@ internal object CoreFetch {
         var state = "RUNNING"
         var finishedAt = 0L
         var result = JSONObject()
+        @Volatile var downloadFile: File? = null
+        @Volatile var committedBytes = 0L
     }
     private val jobs = LinkedHashMap<String, Job>()
     private val cooldown = HashMap<String, Long>()
@@ -74,7 +76,13 @@ internal object CoreFetch {
     }
     fun status(id: String): JSONObject = synchronized(jobs) {
         val job = jobs[id] ?: error("FETCH_JOB_MISSING")
-        JSONObject().put("job_id", id).put("state", job.state).put("result", JSONObject(job.result.toString()))
+        val reply = JSONObject().put("job_id", id).put("state", job.state).put("result", JSONObject(job.result.toString()))
+        if (job.operation == "app_update_apk") {
+            val downloaded = if (job.committedBytes > 0L) job.committedBytes
+            else job.downloadFile?.takeIf { it.isFile }?.length() ?: 0L
+            reply.put("downloaded_bytes", downloaded)
+        }
+        reply
     }
     fun cancel(id: String): String = synchronized(jobs) {
         val job = jobs[id] ?: error("FETCH_JOB_MISSING")
@@ -131,12 +139,15 @@ internal object CoreFetch {
                 check(directory.isDirectory || directory.mkdirs()) { "UPDATE_STORAGE_FAILED" }
                 val file = File.createTempFile("download-", ".part", directory)
                 partial = file
+                job.downloadFile = file
                 val code = session.runAPK(file.absolutePath)
                 if (code == "OK") synchronized(jobs) {
                     if (job.state != "RUNNING") return
                     job.state = "COMMITTING"
                     Files.move(file.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING)
+                    job.committedBytes = destination.length()
+                    job.downloadFile = null
                     partial = null
                 }
                 JSONObject().put("code", code)
@@ -179,6 +190,6 @@ internal object CoreFetch {
                     job.result = JSONObject().put("code", CoreRuntime.failureCode(failure))
                 }
             }
-        } finally { partial?.delete();body?.fill(0);typed?.fill(0);job.session?.cancel();job.metadata?.cancel() }
+        } finally { job.downloadFile = null;partial?.delete();body?.fill(0);typed?.fill(0);job.session?.cancel();job.metadata?.cancel() }
     }
 }

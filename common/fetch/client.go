@@ -136,7 +136,7 @@ func (c Client) Run(ctx context.Context, p Params) Result {
 					result.Code = contextCode(ctx)
 					return result
 				}
-				attemptCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+				attemptCtx, stop := context.WithTimeout(ctx, 8*time.Second)
 				body, status, retry, code := c.attempt(attemptCtx, p, path, node, edge, address)
 				stop()
 				if ctx.Err() != nil {

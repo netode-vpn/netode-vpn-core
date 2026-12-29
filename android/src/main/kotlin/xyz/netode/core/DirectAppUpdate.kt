@@ -29,6 +29,17 @@ object DirectAppUpdate {
 
     internal fun pending(context: Context): File = context.cacheDir.resolve("netode-update/pending.apk")
 
+    fun hasPendingPackage(context: Context, artifact: JSONObject): Boolean {
+        val size = artifact.optLong("size", 0L)
+        if (size <= 0L) return false
+        val apk = pending(context)
+        return apk.isFile && apk.length() == size
+    }
+
+    fun clearPendingPackage(context: Context) {
+        runCatching { pending(context).delete() }
+    }
+
     fun verifyPackage(context: Context, artifact: JSONObject) {
         val target = target(context)
         val apk = pending(context)

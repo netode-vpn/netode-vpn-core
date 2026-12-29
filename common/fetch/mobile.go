@@ -512,6 +512,12 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 		// An internal empty endpoint represents direct HTTPS, never a supplied VPN node.
 		nodes = append([]profile.Endpoint{{}}, nodes...)
 	}
+	totalTargets := 0
+	for _, edge := range c.Edges {
+		totalTargets += min(len(edge.Addresses), 4)
+	}
+	totalTargets *= len(nodes)
+	singleTargetRetried := false
 	for _, node := range nodes {
 		for ai := 0; ai < 4; ai++ {
 			for _, edge := range c.Edges {
@@ -528,7 +534,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 						result.Code = contextCode(ctx)
 						return result
 					}
-					attempt, stop := context.WithTimeout(ctx, 4*time.Second)
+					attempt, stop := context.WithTimeout(ctx, 8*time.Second)
 					body, status, retry, next, code := c.mobileAttempt(attempt, r, sign, nonce, node, edge, edge.Addresses[ai])
 					stop()
 					if ctx.Err() != nil {
@@ -557,6 +563,11 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 					clear(body)
 					if code == "DPOP_NONCE_REQUIRED" && challenge == 0 {
 						nonce = next
+						continue
+					}
+					if code == "FETCH_DEADLINE" && totalTargets == 1 && !singleTargetRetried && ctx.Err() == nil {
+						singleTargetRetried = true
+						challenge--
 						continue
 					}
 					if code == "TELEGRAM_AUTH_EXPIRED" || code == "TELEGRAM_AUTH_UNAVAILABLE" || code == "TELEGRAM_LINK_CONFLICT" || strings.HasPrefix(code, "PAIRING_") || strings.HasPrefix(code, "TRIAL_") || strings.HasPrefix(code, "ACCOUNT_CLOSURE_") {
