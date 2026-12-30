@@ -327,6 +327,9 @@ internal object CoreSession {
                             response = if (refreshed in setOf("SESSION_UPDATED", "SESSION_ACCOUNT_UPDATED", "SESSION_UNCHANGED"))
                                 m.v1SignedPost(wireOp, params, cancelled) else refreshed to null
                         }
+                        if (response.first == "OK" && job.operation == "session_account_settings") {
+                            transactionsSummary = runCatching { m.transactionsStatus() }.getOrDefault(transactionsSummary)
+                        }
                         synchronized(jobs) { if (job.state != "CANCELLED") job.v1Reply = response.second }
                         response.first
                     }

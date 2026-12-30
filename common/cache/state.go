@@ -245,15 +245,18 @@ func ParseRequest(raw []byte) (Request, error) {
 		}
 	case "server_check":
 		withTemporaryAuto := envelope.ExactMembers(r.Params, "connect", "temporary_auto") == nil
-		if !withTemporaryAuto && envelope.ExactMembers(r.Params, "connect") != nil {
+		withManual := envelope.ExactMembers(r.Params, "connect", "manual") == nil
+		if !withTemporaryAuto && !withManual && envelope.ExactMembers(r.Params, "connect") != nil {
 			return r, ErrRequest
 		}
 		var p struct {
 			Connect       *bool `json:"connect"`
 			TemporaryAuto *bool `json:"temporary_auto"`
+			Manual        *bool `json:"manual"`
 		}
 		if envelope.DecodeStrict(r.Params, &p) != nil || p.Connect == nil ||
-			withTemporaryAuto && (p.TemporaryAuto == nil || *p.TemporaryAuto && !*p.Connect) {
+			withTemporaryAuto && (p.TemporaryAuto == nil || *p.TemporaryAuto && !*p.Connect) ||
+			withManual && (p.Manual == nil || *p.Manual && *p.Connect) {
 			return r, ErrRequest
 		}
 	case "fetch":

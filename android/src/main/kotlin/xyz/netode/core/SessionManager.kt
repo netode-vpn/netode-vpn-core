@@ -1494,7 +1494,18 @@ internal class SessionManager(context: Context, val file: File, alias: String,
             if (code != "OK") return@withLock code to null
             val body = android.util.Base64.decode(response.getString("body"), android.util.Base64.NO_WRAP)
             try {
-                "OK" to JSONObject(String(body, Charsets.UTF_8))
+                val reply = JSONObject(String(body, Charsets.UTF_8))
+                if (operation == "account_settings") {
+                    val updatedCurrency = reply.optString("preferred_currency")
+                    if (updatedCurrency in setOf("EUR", "RUB")) {
+                        val sessionId = tokens.getString("session")
+                        val existing = transactionsSnapshot?.takeIf { it.first == sessionId }?.second
+                        val patched = if (existing != null) JSONObject(existing.toString()) else JSONObject()
+                        patched.put("preferred_currency", updatedCurrency)
+                        transactionsSnapshot = sessionId to patched
+                    }
+                }
+                "OK" to reply
             } finally { body.fill(0); response.remove("body") }
         } }
 

@@ -196,4 +196,25 @@ func TestV1FrozenCoreApiCommands(t *testing.T) {
 			t.Fatalf("session req %d failed ParseRequest: %v", i, err)
 		}
 	}
+
+	// 8. Validate server_check manual probe flag (v1.0.10 regression guard).
+	for _, valid := range [][]byte{
+		makeReq(t, "sc1", "server_check", map[string]any{"connect": false}),
+		makeReq(t, "sc2", "server_check", map[string]any{"connect": false, "manual": true}),
+		makeReq(t, "sc3", "server_check", map[string]any{"connect": false, "manual": false}),
+		makeReq(t, "sc4", "server_check", map[string]any{"connect": true, "temporary_auto": true}),
+	} {
+		if _, err := ParseRequest(valid); err != nil {
+			t.Fatalf("valid server_check rejected: %s (%v)", string(valid), err)
+		}
+	}
+	for _, invalid := range [][]byte{
+		makeReq(t, "sc5", "server_check", map[string]any{"connect": true, "manual": true}),
+		makeReq(t, "sc6", "server_check", map[string]any{"connect": false, "manual": nil}),
+		makeReq(t, "sc7", "server_check", map[string]any{"connect": false, "manual": true, "temporary_auto": false}),
+	} {
+		if _, err := ParseRequest(invalid); err == nil {
+			t.Fatalf("invalid server_check accepted: %s", string(invalid))
+		}
+	}
 }
