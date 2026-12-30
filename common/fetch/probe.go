@@ -100,9 +100,24 @@ func (c Client) ProbeServers(ctx context.Context, connect, preferFirst bool) []P
 				}
 				attempts++
 				started := time.Now()
-				var firstByte int64
+				var wroteRequest time.Time
+				var firstByteFromWrite int64
+				var firstByteTotal int64
 				attempt, stop := context.WithTimeout(ctx, 4*time.Second)
-				attempt = httptrace.WithClientTrace(attempt, &httptrace.ClientTrace{GotFirstResponseByte: func() { firstByte = time.Since(started).Milliseconds() }})
+				attempt = httptrace.WithClientTrace(attempt, &httptrace.ClientTrace{
+					WroteRequest: func(httptrace.WroteRequestInfo) {
+						if wroteRequest.IsZero() {
+							wroteRequest = time.Now()
+						}
+					},
+					GotFirstResponseByte: func() {
+						now := time.Now()
+						firstByteTotal = now.Sub(started).Milliseconds()
+						if !wroteRequest.IsZero() {
+							firstByteFromWrite = now.Sub(wroteRequest).Milliseconds()
+						}
+					},
+				})
 				diagnostic := &TransferDiagnostic{}
 				body, status, _, code := c.attemptTracked(attempt, Params{Operation: "server_probe"}, ProbePath, node, edge, ip, diagnostic)
 				stop()
@@ -115,7 +130,11 @@ func (c Client) ProbeServers(ctx context.Context, connect, preferFirst bool) []P
 				clear(body)
 				if valid {
 					item.Code = "OK"
-					item.Milliseconds = max(1, firstByte)
+					rttMs := firstByteFromWrite
+					if rttMs <= 0 {
+						rttMs = firstByteTotal
+					}
+					item.Milliseconds = max(1, rttMs)
 					item.BytesPerSecond = ProbeSize * 1000 / max(1, time.Since(started).Milliseconds())
 					break
 				}

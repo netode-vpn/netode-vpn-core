@@ -55,7 +55,20 @@ internal object CoreFetch {
             }
         }
         val publicRequest = operation in publicOperations
-        check((cooldown[operation] ?: 0L) <= SystemClock.elapsedRealtime()) { "RATE_LIMITED" }
+        val remainingCooldownMs = (cooldown[operation] ?: 0L) - SystemClock.elapsedRealtime()
+        if (remainingCooldownMs > 0L) {
+            if (operation == "app_update_manifest") {
+                val retrySec = ((remainingCooldownMs + 999L) / 1000L).coerceAtLeast(1L).toInt()
+                val job = Job(null, operation).apply {
+                    state = "FAILED"
+                    finishedAt = SystemClock.elapsedRealtime()
+                    result = JSONObject().put("code", "RATE_LIMITED").put("retry_after_seconds", retrySec)
+                }
+                jobs[id] = job
+                return JSONObject().put("job_id", id).put("state", job.state)
+            }
+            error("RATE_LIMITED")
+        }
         check(BuildConfig.DEBUG || operation != "lab_trace") { "FETCH_POLICY_REJECTED" }
         val typed=if(publicRequest)request.toString().toByteArray() else null
         val job = Job(if(publicRequest)null else CoreRuntime.newFetch(request.toString().toByteArray(), FetchNetwork(context.applicationContext)), operation)

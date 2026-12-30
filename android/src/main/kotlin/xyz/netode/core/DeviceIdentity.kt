@@ -98,9 +98,13 @@ internal class DeviceIdentity(context: Context, private val alias: String, creat
     }
 }
 
+private val SUBSCRIPTION_RESET_LINK_PATH =
+    Regex("^/api/m/v1/account/subscriptions/[1-9][0-9]{0,9}/reset-link$")
+
 internal fun isDeviceProofTarget(method: String, uri: URI): Boolean {
     if (uri.scheme != "https" || uri.host == null || uri.userInfo != null ||
         uri.query != null || uri.fragment != null || uri.port != -1) return false
+    val exactPath = uri.rawPath == uri.path
     return when (uri.path) {
         "/api/m/v1/auth/register", "/api/m/v1/auth/email-resend",
         "/api/m/v1/auth/tg/start", "/api/m/v1/auth/tg/poll",
@@ -113,12 +117,20 @@ internal fun isDeviceProofTarget(method: String, uri: URI): Boolean {
         "/api/m/v1/account/close/telegram/start", "/api/m/v1/account/close/telegram/poll",
         "/api/m/v1/account/devices/revoke",
         "/api/m/v1/auth/pair/claim", "/api/m/v1/auth/pair/poll",
-        "/api/m/v1/guest/session", "/api/m/v1/guest/upgrade" ->
-            method == "POST" && uri.rawPath == uri.path
-        "/api/m/v1/account", "/api/m/v1/account/devices", "/api/m/v1/subscription/link" ->
-            method == "GET" && uri.rawPath == uri.path
-        "/api/m/v1/billing/trial" -> method in setOf("GET", "POST") && uri.rawPath == uri.path
-        "/api/m/v1/support/tickets" -> method in setOf("GET", "POST") && uri.rawPath == uri.path
+        "/api/m/v1/guest/session", "/api/m/v1/guest/upgrade",
+        "/api/m/v1/billing/balance/pay",
+        "/api/m/v1/billing/balance/topup-link",
+        "/api/m/v1/billing/upgrade",
+        "/api/m/v1/support/consultant/chat" ->
+            method == "POST" && exactPath
+        "/api/m/v1/account", "/api/m/v1/account/devices", "/api/m/v1/subscription/link",
+        "/api/m/v1/account/transactions", "/api/m/v1/account/referral",
+        "/api/m/v1/account/referrals" ->
+            method == "GET" && exactPath
+        "/api/m/v1/account/settings" ->
+            method == "PATCH" && exactPath
+        "/api/m/v1/billing/trial" -> method in setOf("GET", "POST") && exactPath
+        "/api/m/v1/support/tickets" -> method in setOf("GET", "POST") && exactPath
         "/api/m/v1/billing/checkout-link", "/api/m/v1/billing/checkout-status",
         "/api/m/v1/billing/checkout-resume", "/api/m/v1/billing/quote",
         "/api/m/v1/auth/select" -> method == "POST"
@@ -126,6 +138,6 @@ internal fun isDeviceProofTarget(method: String, uri: URI): Boolean {
         "/api/m/v1/subscriptions" -> method == "GET"
         "/api/m/v1/auth/session", "/api/m/v1/auth/refresh", "/api/m/v1/auth/logout",
         "/api/m/v1/profile" -> method == "GET" || method == "POST"
-        else -> false
+        else -> method == "POST" && exactPath && SUBSCRIPTION_RESET_LINK_PATH.matches(uri.path)
     }
 }

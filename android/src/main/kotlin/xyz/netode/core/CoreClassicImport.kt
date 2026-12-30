@@ -350,7 +350,8 @@ internal object CoreClassicImport {
         val headers: JSONObject
         val payload: ByteArray
         if (remote) {
-            val downloaded = Netapi.downloadClassicSubscription(source, allowHttp, FetchNetwork(context))
+            val viaTunnel = CoreStatus.phase == "CONNECTED"
+            val downloaded = Netapi.downloadClassicSubscriptionRouted(source, allowHttp, viaTunnel, FetchNetwork(context))
             headers = try { JSONObject(String(downloaded, Charsets.UTF_8)) } finally { downloaded.fill(0) }
             payload = Base64.decode(headers.getString("body"), Base64.NO_WRAP)
             headers.remove("body")

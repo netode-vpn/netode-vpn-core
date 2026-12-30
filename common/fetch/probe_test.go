@@ -180,3 +180,33 @@ func TestLastServerSuccessAvoidsScanningRemainingCandidates(t *testing.T) {
 		t.Fatal("last-mode scanned unrelated hosts", results, count.Load())
 	}
 }
+
+func TestProbeServersExcludesColdDialOverheadFromRTT(t *testing.T) {
+	s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(15 * time.Millisecond)
+		raw := make([]byte, fetch.ProbeSize)
+		for i := range raw {
+			raw[i] = byte(i % 251)
+		}
+		_, _ = w.Write(raw)
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	c := fetch.Client{
+		Roots: roots,
+		Edges: []fetch.Edge{{ID: "edge", ServerName: "api.example", Addresses: []string{"192.0.2.1"}, Pins: []string{pin}}},
+		Nodes: []profile.Endpoint{node()},
+		Dial: func(ctx context.Context, _ profile.Endpoint, _ string) (net.Conn, error) {
+			// Simulate 250ms cold-start tunnel/handshake overhead before the HTTP exchange.
+			time.Sleep(250 * time.Millisecond)
+			return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+		},
+	}
+	results := c.ProbeServers(context.Background(), false, false)
+	if len(results) != 1 || results[0].Code != "OK" {
+		t.Fatalf("expected OK probe result, got %+v", results)
+	}
+	if results[0].Milliseconds >= 200 {
+		t.Fatalf("expected warm RTT excluding 250ms dial setup, got %d ms", results[0].Milliseconds)
+	}
+}

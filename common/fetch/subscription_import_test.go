@@ -3,6 +3,7 @@ package fetch
 import (
 	"context"
 	"encoding/base64"
+	"net/netip"
 	"testing"
 )
 
@@ -41,10 +42,39 @@ func TestSubscriptionHostAuthorizationRequiresExactHTTPSPath(t *testing.T) {
 
 func TestSubscriptionDownloadRejectsLocalSourcesBeforeOpeningSocket(t *testing.T) {
 	for _, input := range []string{"file:///sample", "https://127.0.0.1/mock", "https://[::1]/mock",
-		"https://100.64.1.1/mock", "https://198.51.100.1/mock", "https://router.local/mock", "http://provider.example.com/mock"} {
+		"https://100.64.1.1/mock", "https://198.51.100.1/mock", "https://198.18.0.5/mock", "https://router.local/mock", "http://provider.example.com/mock"} {
 		if _, err := DownloadSubscription(context.Background(), input, false, nil); err != ErrPolicy {
 			t.Error("source should be rejected at URL parsing", input, err)
 		}
+		if _, err := DownloadSubscriptionWithOptions(context.Background(), input, false, nil, true); err != ErrPolicy {
+			t.Error("viaTunnel must still reject local/FakeIP literal URLs", input, err)
+		}
+	}
+}
+
+func TestAllowedSubscriptionDialIPFakeIPPolicy(t *testing.T) {
+	fakeIP := netip.MustParseAddr("198.18.0.42")
+	loopback := netip.MustParseAddr("127.0.0.1")
+	privateIP := netip.MustParseAddr("10.0.0.5")
+	publicIP := netip.MustParseAddr("1.1.1.1")
+
+	if allowedSubscriptionDialIP(fakeIP, "sub.example.com", false) {
+		t.Fatal("FakeIP must not be allowed for direct protected dial")
+	}
+	if !allowedSubscriptionDialIP(fakeIP, "sub.example.com", true) {
+		t.Fatal("FakeIP must be allowed for public DNS host when viaTunnel=true")
+	}
+	if allowedSubscriptionDialIP(fakeIP, "198.18.0.42", true) {
+		t.Fatal("FakeIP literal host must never be allowed even when viaTunnel=true")
+	}
+	if allowedSubscriptionDialIP(fakeIP, "router.local", true) {
+		t.Fatal("local hostname must never be allowed even when viaTunnel=true")
+	}
+	if allowedSubscriptionDialIP(loopback, "sub.example.com", true) || allowedSubscriptionDialIP(privateIP, "sub.example.com", true) {
+		t.Fatal("loopback/RFC1918 must always be blocked")
+	}
+	if !allowedSubscriptionDialIP(publicIP, "sub.example.com", false) {
+		t.Fatal("public IP should be allowed")
 	}
 }
 

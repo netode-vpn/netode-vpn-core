@@ -18,7 +18,7 @@ import java.util.concurrent.Executors
 /** One bounded, cancellable user-requested probe; never schedules background scans. */
 internal object CoreServers {
     private class Job(val id: String,val network: String,val profile: JSONObject,val connect: Boolean,
-        val temporaryAuto: Boolean) {
+        val temporaryAuto: Boolean,val manual: Boolean = false) {
         var state="RUNNING"
         var code="CHECKING"
         var chosen: String?=null
@@ -26,11 +26,13 @@ internal object CoreServers {
         var probe: ProbeSession?=null
         var checkResults = emptyList<String>()
     }
+    private const val MANUAL_COOLDOWN_SEC = 20L
     private val monitor=Any()
     private val worker=Executors.newSingleThreadExecutor()
     private var current: Job?=null
     private var historyStore: CoreSecureStore?=null
     @Volatile private var history=JSONObject()
+    private val manualCheckedAt = HashMap<String, Long>()
     private var loading=false
     @Volatile internal var debugAttemptDetails: String = "[]"
     fun initialize(context: Context)=synchronized(monitor) {
@@ -63,9 +65,16 @@ internal object CoreServers {
                     .put("milliseconds",row.optLong("milliseconds")).put("checked_at",row.getLong("checked_at")))
             }}
             val matchingJob = job?.takeIf { it.network == token && it.profile.getJSONObject("selection").getString("scope_key") == scope }
+            val manualRetryAfter = if (token != null && scope != null) {
+                val now = runCatching { CoreRuntime.currentTime() }.getOrElse { System.currentTimeMillis() / 1000L }
+                val last = manualCheckedAt["$scope|$token"] ?: 0L
+                val elapsed = now - last
+                if (elapsed in 0 until MANUAL_COOLDOWN_SEC) (MANUAL_COOLDOWN_SEC - elapsed).toInt() else 0
+            } else 0
             JSONObject().put("busy",job?.state in setOf("RUNNING","COMMITTING"))
                 .put("job_id",job?.id?:JSONObject.NULL).put("code",matchingJob?.code?:"NOT_CHECKED")
                 .put("check_results", JSONArray(matchingJob?.checkResults.orEmpty()))
+                .put("manual_retry_after_sec", manualRetryAfter)
                 .put("chosen_endpoint",job?.chosen?:JSONObject.NULL).put("fallback",job?.fallback==true&&job.profile.getJSONObject("selection").getString("scope_key")==scope).put("results",rows)
         }
     }
@@ -74,6 +83,7 @@ internal object CoreServers {
         val profile=CoreRuntime.profileStatus()
         val params = request.getJSONObject("params")
         val connect = params.getBoolean("connect")
+        val manual = params.optBoolean("manual", false)
         val temporaryAuto = if (params.has("temporary_auto")) {
             (params.get("temporary_auto") as? Boolean) ?: error("INVALID_REQUEST")
         } else false
@@ -82,10 +92,10 @@ internal object CoreServers {
         val token = runCatching { network(context) }.getOrElse {
             if (connect && fixed && !temporaryAuto) "offline" else throw it
         }
-        val job = Job(request.getString("id"), token, profile, connect, temporaryAuto)
+        val job = Job(request.getString("id"), token, profile, connect, temporaryAuto, manual)
         synchronized(monitor) {
             check(current?.state !in setOf("RUNNING","COMMITTING")) {"SERVER_CHECK_BUSY"}
-            check(CoreStatus.phase in setOf("STOPPED","FAILED","CONNECTED")) {"SERVER_CHECK_BUSY"}
+            check(CoreStatus.phase in setOf("STOPPED","FAILED","CONNECTED","PAUSED")) {"SERVER_CHECK_BUSY"}
             current=job
             if(BuildConfig.DEBUG) debugAttemptDetails="[]"
         }
@@ -137,15 +147,16 @@ internal object CoreServers {
     }
     private fun connect(context: Context,job: Job,endpoint: String,fallback: Boolean)=synchronized(monitor) {
         if(cancelled(job)) return@synchronized
-        check(CoreStatus.phase in setOf("STOPPED","FAILED","CONNECTED")) {"SERVER_CHECK_BUSY"}
-        if(CoreStatus.phase=="CONNECTED"&&CoreStatus.endpointID!=endpoint)
-            check(CoreStatus.activeService?.protectionStatus()?.optBoolean("lockdown_enabled")==true) {"SWITCH_REQUIRES_LOCKDOWN"}
+        check(CoreStatus.phase in setOf("STOPPED","FAILED","CONNECTED","PAUSED")) {"SERVER_CHECK_BUSY"}
+        val lockdown = CoreStatus.activeService?.protectionStatus()?.optBoolean("lockdown_enabled") == true
         check(android.net.VpnService.prepare(context)==null) {"CONSENT_REQUIRED"}
         job.chosen=endpoint;job.fallback=fallback;job.state="COMMITTING"
         if(CoreStatus.phase!="CONNECTED"||CoreStatus.endpointID!=endpoint) {
             val intent = Intent(context, NetodeVpnService::class.java).setAction(NetodeVpnService.START_SAVED)
                 .putExtra(NetodeVpnService.ENDPOINT, endpoint)
-            if (CoreStatus.phase == "CONNECTED" && CoreStatus.savedProfileActive) {
+            // Preserve strict in-place TUN handover when Android Lockdown is enabled;
+            // without Lockdown, perform a clean restart onto the newly selected server.
+            if (CoreStatus.phase == "CONNECTED" && CoreStatus.savedProfileActive && lockdown) {
                 intent.putExtra(NetodeVpnService.SWITCH_FROM, CoreStatus.endpointID)
             }
             context.startForegroundService(intent)
@@ -156,6 +167,7 @@ internal object CoreServers {
         try {
             if(cancelled(job)) return
             val directPrefs=job.profile.getJSONObject("selection")
+            val lockdown = CoreStatus.activeService?.protectionStatus()?.optBoolean("lockdown_enabled") == true
             var verifyFixedSwitch = false
             if(job.connect&&!job.temporaryAuto&&directPrefs.getString("mode")=="fixed") {
                 val currentProfile=CoreRuntime.profileStatus()
@@ -164,14 +176,12 @@ internal object CoreServers {
                 val host=(0 until hosts.length()).map {hosts.getJSONObject(it)}.firstOrNull {it.getString("id")==directPrefs.getString("host_id")}
                 check(host!=null) {"SERVER_SELECTION_EMPTY"}
                 val endpoint = host.getJSONArray("endpoint_ids").getString(0)
-                verifyFixedSwitch = CoreStatus.phase == "CONNECTED" && CoreStatus.endpointID != endpoint
+                verifyFixedSwitch = CoreStatus.phase == "CONNECTED" && CoreStatus.endpointID != endpoint && lockdown
                 if (!verifyFixedSwitch) {
-                    // Cached fixed startup remains independent of probe HTTP and history storage.
+                    // Cached fixed startup (and user-initiated server switching without Lockdown)
+                    // stays independent of probe HTTP and history storage.
                     connect(context, job, endpoint, false)
                     return
-                }
-                check(CoreStatus.activeService?.protectionStatus()?.optBoolean("lockdown_enabled") == true) {
-                    "SWITCH_REQUIRES_LOCKDOWN"
                 }
             }
             // A failed encrypted-store load must not reset the probe cooldown.
@@ -199,17 +209,35 @@ internal object CoreServers {
             val candidates=eligible.take(if(job.connect) 3 else 10)
             check(candidates.isNotEmpty()) {"SERVER_SELECTION_EMPTY"}
             val ids=candidates.map {it.getJSONArray("endpoint_ids").getString(0)}
-            val results = if (verifyFixedSwitch) mutableMapOf<String, JSONObject>()
+            val scopeKey=prefs.getString("scope_key")
+            val manualKey="$scopeKey|${job.network}"
+            val isManualCheck = !job.connect && job.manual
+            if (isManualCheck) {
+                val blocked = synchronized(monitor) {
+                    val last = manualCheckedAt[manualKey] ?: 0L
+                    now - last in 0 until MANUAL_COOLDOWN_SEC
+                }
+                if (blocked) {
+                    synchronized(monitor) {
+                        if (current === job && job.state == "RUNNING") {
+                            job.code = "RATE_LIMITED"
+                            job.state = "COMPLETED"
+                        }
+                    }
+                    return
+                }
+                synchronized(monitor) { manualCheckedAt[manualKey] = now }
+            }
+            val results = if (verifyFixedSwitch || isManualCheck) mutableMapOf<String, JSONObject>()
                 else ids.mapNotNull { old[it]?.takeIf { r -> now - r.getLong("checked_at") in 0..299 } }
                     .associateBy { it.getString("endpoint_id") }.toMutableMap()
             val attempts=history.optJSONArray("attempts")?:JSONArray()
             val priorAttempts=(0 until attempts.length()).map {attempts.getJSONObject(it)}
-            val scopeKey=prefs.getString("scope_key")
             val freshAttempt=priorAttempts.filter {it.optString("scope")==scopeKey&&it.optString("network")==job.network&&now-it.getLong("at") in 0..299}.map {it.getString("endpoint_id")}.toSet()
             val lastAlreadyWorks=job.connect&&mode=="last"&&results[ids.first()]?.optString("code")=="OK"
             val missing = when {
-                // Before replacing a working tunnel, even a recently measured node must answer now.
-                verifyFixedSwitch -> ids
+                // Before replacing a working tunnel, or on an explicit user tap on "Check", probe live.
+                verifyFixedSwitch || isManualCheck -> ids
                 lastAlreadyWorks -> emptyList()
                 else -> ids.filter { it !in results && it !in freshAttempt }
             }

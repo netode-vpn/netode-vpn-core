@@ -53,4 +53,58 @@ class DeviceProofTargetTest {
         assertFalse(isDeviceProofTarget("PUT", URI(support)))
         assertFalse(isDeviceProofTarget("GET", URI("$edge/api/m/v1/support/%74ickets")))
     }
+
+    @Test
+    fun v1CabinetBillingAndConsultantRoutesMatchGoContract() {
+        val edge = "https://backup-api.netode.xyz"
+        val expected = listOf(
+            "GET" to "/api/m/v1/account/transactions",
+            "GET" to "/api/m/v1/account/referral",
+            "GET" to "/api/m/v1/account/referrals",
+            "PATCH" to "/api/m/v1/account/settings",
+            "POST" to "/api/m/v1/billing/balance/pay",
+            "POST" to "/api/m/v1/billing/balance/topup-link",
+            "POST" to "/api/m/v1/billing/upgrade",
+            "POST" to "/api/m/v1/account/subscriptions/32/reset-link",
+            "POST" to "/api/m/v1/support/consultant/chat",
+        )
+        for ((method, path) in expected) {
+            assertTrue("Expected DPoP target allowed: $method $path", isDeviceProofTarget(method, URI(edge + path)))
+            for (wrongMethod in listOf("GET", "POST", "PATCH", "PUT", "DELETE").filter { it != method }) {
+                assertFalse("Wrong method $wrongMethod accepted for $path", isDeviceProofTarget(wrongMethod, URI(edge + path)))
+            }
+            assertFalse("Query string accepted for $path", isDeviceProofTarget(method, URI("$edge$path?x=1")))
+        }
+        // Negative cases for reset-link ID and percent-encoding
+        assertFalse(isDeviceProofTarget("POST", URI("$edge/api/m/v1/account/subscriptions/0/reset-link")))
+        assertFalse(isDeviceProofTarget("POST", URI("$edge/api/m/v1/account/subscriptions/abc/reset-link")))
+        assertFalse(isDeviceProofTarget("POST", URI("$edge/api/m/v1/account/subscriptions/12345678901/reset-link")))
+        assertFalse(isDeviceProofTarget("POST", URI("$edge/api/m/v1/account/subscriptions/12%2f34/reset-link")))
+        assertFalse(isDeviceProofTarget("GET", URI("$edge/api/m/v1/account/%74ransactions")))
+        assertFalse(isDeviceProofTarget("PATCH", URI("$edge/api/m/v1/account/%73ettings")))
+        // Anonymous telemetry endpoint must NEVER be signed with DPoP
+        assertFalse(isDeviceProofTarget("POST", URI("$edge/api/m/v1/telemetry/reachability")))
+
+        // Contract sync check against Go netcore/common/fetch/v1_endpoints.go
+        val candidates = listOf(
+            java.io.File("../common/fetch/v1_endpoints.go"),
+            java.io.File("netcore/common/fetch/v1_endpoints.go"),
+            java.io.File("common/fetch/v1_endpoints.go"),
+        )
+        val goFile = candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate v1_endpoints.go from ${java.io.File(".").absolutePath}")
+        val goSource = goFile.readText()
+        val pathRegex = Regex("""(\w+Path)\s*=\s*"(/api/m/v1/[^"]+)"""")
+        val goPaths = pathRegex.findAll(goSource)
+            .filter { it.groupValues[1] != "ReachabilityTelemetryPath" }
+            .map { it.groupValues[2] }
+            .toList()
+        assertTrue("Expected at least 8 DPoP paths in v1_endpoints.go", goPaths.size >= 8)
+        for (goPath in goPaths) {
+            val allowedByAnyMethod = listOf("GET", "POST", "PATCH").any { m ->
+                isDeviceProofTarget(m, URI(edge + goPath))
+            }
+            assertTrue("Go endpoint $goPath is missing from DeviceIdentity.isDeviceProofTarget()", allowedByAnyMethod)
+        }
+    }
 }

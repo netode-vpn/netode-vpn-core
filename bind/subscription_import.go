@@ -25,10 +25,14 @@ func IsNetodeSubscription(state, pinnedRoot, clock []byte, source string) (bool,
 }
 
 func DownloadClassicSubscription(source string, allowHTTP bool, platform FetchPlatform) ([]byte, error) {
+	return DownloadClassicSubscriptionRouted(source, allowHTTP, false, platform)
+}
+
+func DownloadClassicSubscriptionRouted(source string, allowHTTP bool, viaTunnel bool, platform FetchPlatform) ([]byte, error) {
 	if platform == nil {
 		return nil, fetch.ErrPolicy
 	}
-	file, err := fetch.DownloadSubscription(context.Background(), source, allowHTTP, platform.ProtectNode)
+	file, err := fetch.DownloadSubscriptionWithOptions(context.Background(), source, allowHTTP, platform.ProtectNode, viaTunnel)
 	if err != nil {
 		return nil, err
 	}
