@@ -260,6 +260,8 @@ internal object CoreRuntime {
         strictMode: Boolean,
         customRulesJson: ByteArray,
         ruDirect: Boolean,
+        lanProxyEnabled: Boolean = false,
+        lanProxyPort: Int = CoreNetworkSettings.DEFAULT_LAN_PROXY_PORT,
         cancelled: () -> Boolean = { false },
     ): ByteArray = runBlocking {
         lock.withLock {
@@ -277,7 +279,7 @@ internal object CoreRuntime {
             val raw = checkNotNull(updatedState)
             try {
                 check(!cancelled()) { "START_CANCELLED" }
-                Netapi.composeProfileNeutralConfig(
+                Netapi.composeProfileNeutralConfigV2(
                     raw,
                     pinnedRoot(),
                     scope(raw),
@@ -288,6 +290,8 @@ internal object CoreRuntime {
                     strictMode,
                     customRulesJson,
                     ruDirect,
+                    lanProxyEnabled,
+                    lanProxyPort,
                 )
             } finally {
                 raw.fill(0)

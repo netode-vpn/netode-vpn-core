@@ -500,6 +500,8 @@ internal object CoreClassicImport {
         strictMode: Boolean,
         customRulesJson: ByteArray,
         ruDirect: Boolean,
+        lanProxyEnabled: Boolean = false,
+        lanProxyPort: Int = CoreNetworkSettings.DEFAULT_LAN_PROXY_PORT,
     ): Pair<ByteArray, ClassicRecoveryTarget> {
         check(index in 0 until MAX_SERVERS) { "CLASSIC_SUBSCRIPTION_CHANGED" }
         val data = readData()
@@ -511,7 +513,7 @@ internal object CoreClassicImport {
         val target = extractTarget(resolvedId, record, index) ?: error("CLASSIC_SUBSCRIPTION_CHANGED")
         val raw = Base64.decode(record.getString("body"), Base64.NO_WRAP)
         val neutral = try {
-            Netapi.composeClassicNeutralConfig(raw, index, mtu, allowLan, strictMode, customRulesJson, ruDirect)
+            Netapi.composeClassicNeutralConfigV2(raw, index, mtu, allowLan, strictMode, customRulesJson, ruDirect, lanProxyEnabled, lanProxyPort)
         } finally {
             raw.fill(0)
         }

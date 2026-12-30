@@ -27,7 +27,8 @@ import (
 	"github.com/xtls/xray-core/transport/internet"
 
 	// Register strictly client-side Xray core features (NO commander/api, NO reverse,
-	// NO socks/http/dokodemo inbounds, NO shadowsocks_2022).
+	// NO dokodemo inbound, NO shadowsocks_2022). Socks/HTTP inbounds are instantiated
+	// ONLY when the user explicitly opts into LAN VPN sharing (disabled by default).
 	_ "github.com/xtls/xray-core/app/dispatcher"
 	_ "github.com/xtls/xray-core/app/dns"
 	_ "github.com/xtls/xray-core/app/dns/fakedns"
@@ -38,8 +39,10 @@ import (
 	_ "github.com/xtls/xray-core/app/router"
 	_ "github.com/xtls/xray-core/proxy/blackhole"
 	_ "github.com/xtls/xray-core/proxy/freedom"
+	_ "github.com/xtls/xray-core/proxy/http"
 	_ "github.com/xtls/xray-core/proxy/hysteria"
 	_ "github.com/xtls/xray-core/proxy/shadowsocks"
+	_ "github.com/xtls/xray-core/proxy/socks"
 	_ "github.com/xtls/xray-core/proxy/trojan"
 	_ "github.com/xtls/xray-core/proxy/vless/outbound"
 	_ "github.com/xtls/xray-core/proxy/vmess/outbound"

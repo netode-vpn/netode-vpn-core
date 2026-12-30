@@ -106,13 +106,24 @@ internal class SingboxTunnelEngineAdapter : TunnelEngineAdapter {
             stage = "DESTINATION_ROUTING"
             val mode = request.appRouting.policy.mode
             val networkSettings = request.networkSettings
+            val lanProxyEnabled = networkSettings.lanProxyEnabled
+            val lanProxyPort = networkSettings.lanProxyPort
             fun configureNetwork(lan: String = ""): String {
                 val rules = request.destinationRules.rules.toByteArray(Charsets.UTF_8)
                 val russianDirect = mode != "strict" && networkSettings.russianSitesDirect
                 val cloudPreset = if (russianDirect) request.cloudRulesPreset else null
                 val routed = try {
-                    if (endpoint != null || importedConfig != null || lan.isNotEmpty()) {
-                        Netapi.applyTunnelNetworkV2(baseConfig, rules, mode == "strict", cloudPreset, lan, russianDirect)
+                    if (endpoint != null || importedConfig != null || lan.isNotEmpty() || lanProxyEnabled) {
+                        Netapi.applyTunnelNetworkV3(
+                            baseConfig,
+                            rules,
+                            mode == "strict",
+                            cloudPreset,
+                            lan,
+                            russianDirect,
+                            lanProxyEnabled,
+                            lanProxyPort,
+                        )
                     } else {
                         Netapi.applyDestinationRulesWithPreset(baseConfig, rules, mode == "strict", cloudPreset)
                     }
@@ -246,6 +257,8 @@ internal class SingboxTunnelEngineAdapter : TunnelEngineAdapter {
                 canonicalProtocol = resolvedProtocol,
                 activeServerFallbackName = parsedOutbound.optString("tag", ""),
                 resolvedClassicTarget = classicTarget,
+                lanProxyActive = lanProxyEnabled,
+                lanProxyPort = if (lanProxyEnabled) lanProxyPort else 0,
             )
         } catch (failure: TunnelStageException) {
             throw failure

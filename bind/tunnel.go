@@ -185,11 +185,16 @@ func CheckNeutralConfig(neutralConfigJSON []byte) error {
 // for the classic subscription server at index, applying MTU, LAN, strict mode,
 // RU direct preset, and optional custom destination rules.
 func ComposeClassicNeutralConfig(raw []byte, index int32, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool) ([]byte, error) {
+	return ComposeClassicNeutralConfigV2(raw, index, mtu, allowLAN, strictMode, customRulesJSON, ruDirect, false, 0)
+}
+
+// ComposeClassicNeutralConfigV2 extends ComposeClassicNeutralConfig with opt-in LAN proxy settings.
+func ComposeClassicNeutralConfigV2(raw []byte, index int32, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool, lanProxyEnabled bool, lanProxyPort int32) ([]byte, error) {
 	cfg, err := subscription.ImportNeutralConfig(raw, int(index), "")
 	if err != nil {
 		return nil, err
 	}
-	if err := applyNeutralOptions(&cfg, mtu, allowLAN, strictMode, customRulesJSON, ruDirect); err != nil {
+	if err := applyNeutralOptions(&cfg, mtu, allowLAN, strictMode, customRulesJSON, ruDirect, lanProxyEnabled, lanProxyPort); err != nil {
 		return nil, err
 	}
 	if err := engine.ValidateNeutralConfig(cfg); err != nil {
@@ -202,6 +207,11 @@ func ComposeClassicNeutralConfig(raw []byte, index int32, mtu int32, allowLAN bo
 // (v1/v2/v3) from encrypted state, selects endpointID (or the best engine-compatible
 // cascade candidate when endpointID is empty), and returns JSON-encoded engine.NeutralConfig.
 func ComposeProfileNeutralConfig(state, pinnedRoot, sessionScope, clock []byte, endpointID string, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool) ([]byte, error) {
+	return ComposeProfileNeutralConfigV2(state, pinnedRoot, sessionScope, clock, endpointID, mtu, allowLAN, strictMode, customRulesJSON, ruDirect, false, 0)
+}
+
+// ComposeProfileNeutralConfigV2 extends ComposeProfileNeutralConfig with opt-in LAN proxy settings.
+func ComposeProfileNeutralConfigV2(state, pinnedRoot, sessionScope, clock []byte, endpointID string, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool, lanProxyEnabled bool, lanProxyPort int32) ([]byte, error) {
 	root, err := trust.DecodeRoot(pinnedRoot)
 	if err != nil {
 		return nil, errors.New("TRUST_UNCONFIGURED")
@@ -268,7 +278,7 @@ func ComposeProfileNeutralConfig(state, pinnedRoot, sessionScope, clock []byte, 
 	if err != nil {
 		return nil, err
 	}
-	if err := applyNeutralOptions(&cfg, mtu, allowLAN, strictMode, customRulesJSON, ruDirect); err != nil {
+	if err := applyNeutralOptions(&cfg, mtu, allowLAN, strictMode, customRulesJSON, ruDirect, lanProxyEnabled, lanProxyPort); err != nil {
 		return nil, err
 	}
 	if err := engine.ValidateNeutralConfig(cfg); err != nil {
@@ -283,7 +293,7 @@ func ClassicBatchCooldownSeconds(networkSig string) int32 {
 	return int32(CheckClassicBatchCooldown(networkSig, time.Now()))
 }
 
-func applyNeutralOptions(cfg *engine.NeutralConfig, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool) error {
+func applyNeutralOptions(cfg *engine.NeutralConfig, mtu int32, allowLAN bool, strictMode bool, customRulesJSON []byte, ruDirect bool, lanProxyEnabled bool, lanProxyPort int32) error {
 	if mtu > 0 {
 		cfg.MTU = int(mtu)
 	} else if cfg.MTU == 0 {
@@ -291,6 +301,14 @@ func applyNeutralOptions(cfg *engine.NeutralConfig, mtu int32, allowLAN bool, st
 	}
 	cfg.StrictMode = strictMode
 	cfg.AllowLAN = allowLAN && !strictMode
+	if lanProxyEnabled {
+		cfg.LanProxy = &engine.LanProxySpec{
+			Enabled: true,
+			Port:    int(lanProxyPort),
+		}
+	} else {
+		cfg.LanProxy = nil
+	}
 	cfg.Routing.RejectIPv6 = true
 	if strictMode || !ruDirect {
 		cfg.Routing.RussianDirectEnabled = false

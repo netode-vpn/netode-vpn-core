@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	tagProxy  = "proxy"
-	tagDirect = "direct"
-	tagBlock  = "block"
+	tagProxy      = "proxy"
+	tagDirect     = "direct"
+	tagBlock      = "block"
+	tagLanSocksIn = "lan-socks-in"
+	tagLanHttpIn  = "lan-http-in"
 )
 
 func composeXrayConfig(cfg engine.NeutralConfig) ([]byte, error) {
@@ -60,7 +62,106 @@ func composeXrayConfig(cfg engine.NeutralConfig) ([]byte, error) {
 		"localhost",
 	}
 
+	lanProxyEnabled := cfg.LanProxy != nil && cfg.LanProxy.Enabled
+	inbounds := []any{}
 	rules := []any{}
+	if lanProxyEnabled {
+		socksPort := cfg.LanProxy.Port
+		httpPort := cfg.LanProxy.HTTPPort()
+		inbounds = append(inbounds,
+			map[string]any{
+				"tag":      tagLanSocksIn,
+				"listen":   "0.0.0.0",
+				"port":     socksPort,
+				"protocol": "socks",
+				"settings": map[string]any{"auth": "noauth", "udp": true},
+			},
+			map[string]any{
+				"tag":      tagLanHttpIn,
+				"listen":   "0.0.0.0",
+				"port":     httpPort,
+				"protocol": "http",
+				"settings": map[string]any{},
+			},
+		)
+		lanTags := []string{tagLanSocksIn, tagLanHttpIn}
+		allowedSources := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"}
+		// Anti-SSRF block for LAN proxy clients.
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  lanTags,
+			"ip":          []string{"127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "::1/128", "fe80::/10"},
+			"outboundTag": tagBlock,
+		})
+		if !cfg.AllowLAN || cfg.StrictMode {
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  lanTags,
+				"ip":          []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
+				"outboundTag": tagBlock,
+			})
+		}
+		if cfg.Routing.RejectIPv6 {
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  lanTags,
+				"ip":          []string{"::/0"},
+				"outboundTag": tagBlock,
+			})
+		}
+		// Explicit proxy overrides for verified RFC1918 LAN clients.
+		if len(proxyDomains) > 0 {
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  lanTags,
+				"source":      allowedSources,
+				"domain":      proxyDomains,
+				"outboundTag": tagProxy,
+			})
+		}
+		if len(proxyCIDRs) > 0 {
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  lanTags,
+				"source":      allowedSources,
+				"ip":          proxyCIDRs,
+				"outboundTag": tagProxy,
+			})
+		}
+		if hasDirect {
+			if len(directDomains) > 0 {
+				rules = append(rules, map[string]any{
+					"type":        "field",
+					"inboundTag":  lanTags,
+					"source":      allowedSources,
+					"domain":      directDomains,
+					"outboundTag": tagDirect,
+				})
+			}
+			if len(directCIDRs) > 0 {
+				rules = append(rules, map[string]any{
+					"type":        "field",
+					"inboundTag":  lanTags,
+					"source":      allowedSources,
+					"ip":          directCIDRs,
+					"outboundTag": tagDirect,
+				})
+			}
+		}
+		// Default route for verified RFC1918 LAN clients -> proxy.
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  lanTags,
+			"source":      allowedSources,
+			"outboundTag": tagProxy,
+		})
+		// Catch-all block for any non-RFC1918 source reaching LAN proxy inbounds.
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  lanTags,
+			"outboundTag": tagBlock,
+		})
+	}
 	if cfg.Routing.RejectIPv6 {
 		rules = append(rules, map[string]any{
 			"type":        "field",
@@ -117,7 +218,7 @@ func composeXrayConfig(cfg engine.NeutralConfig) ([]byte, error) {
 			"access":   "none",
 			"error":    "none",
 		},
-		"inbounds": []any{},
+		"inbounds": inbounds,
 		"fakedns": []any{
 			map[string]any{
 				"ipPool":   engine.DefaultFakeIPv4Range,
@@ -139,7 +240,7 @@ func composeXrayConfig(cfg engine.NeutralConfig) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyXraySanitized(raw); err != nil {
+	if err := verifyXraySanitized(raw, lanProxyEnabled); err != nil {
 		return nil, err
 	}
 	return raw, nil
@@ -559,7 +660,7 @@ func buildXrayStreamSettings(tlsSpec *engine.TLSSpec, tr *engine.TransportSpec) 
 	return stream, nil
 }
 
-func verifyXraySanitized(raw []byte) error {
+func verifyXraySanitized(raw []byte, allowLanProxy bool) error {
 	var parsed struct {
 		Log struct {
 			Access string `json:"access"`
@@ -575,8 +676,22 @@ func verifyXraySanitized(raw []byte) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return fmt.Errorf("%w: invalid generated xray json: %v", engine.ErrInvalidConfig, err)
 	}
-	if len(parsed.Inbounds) != 0 {
-		return fmt.Errorf("%w: external inbounds are forbidden in xray config", engine.ErrInvalidConfig)
+	if !allowLanProxy {
+		if len(parsed.Inbounds) != 0 {
+			return fmt.Errorf("%w: external inbounds are forbidden in xray config", engine.ErrInvalidConfig)
+		}
+	} else {
+		if len(parsed.Inbounds) != 2 ||
+			parsed.Inbounds[0]["tag"] != tagLanSocksIn || parsed.Inbounds[0]["protocol"] != "socks" ||
+			parsed.Inbounds[1]["tag"] != tagLanHttpIn || parsed.Inbounds[1]["protocol"] != "http" {
+			return fmt.Errorf("%w: unexpected LAN proxy inbounds in xray config", engine.ErrInvalidConfig)
+		}
+		for _, inb := range parsed.Inbounds {
+			portVal, _ := inb["port"].(float64)
+			if int(portVal) < engine.MinLANProxyPort || int(portVal) > engine.MaxLANProxyPort {
+				return fmt.Errorf("%w: LAN proxy port out of bounds in xray config", engine.ErrInvalidConfig)
+			}
+		}
 	}
 	if parsed.API != nil || parsed.Reverse != nil {
 		return fmt.Errorf("%w: api/reverse sections are forbidden in xray config", engine.ErrInvalidConfig)

@@ -74,6 +74,8 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
             val mode = request.appRouting.policy.mode
             val strictMode = mode == "strict"
             val allowLan = request.networkSettings.allowLan && !strictMode
+            val lanProxyEnabled = request.networkSettings.lanProxyEnabled
+            val lanProxyPort = request.networkSettings.lanProxyPort
             val requestedMtu = request.networkSettings.mtu.takeIf { it in 1280..1500 } ?: 1280
             val customRulesBytes = request.destinationRules.rules.toByteArray(Charsets.UTF_8)
             val ruDirect = !strictMode && request.networkSettings.russianSitesDirect
@@ -91,6 +93,8 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
                             strictMode = strictMode,
                             customRulesJson = customRulesBytes,
                             ruDirect = ruDirect,
+                            lanProxyEnabled = lanProxyEnabled,
+                            lanProxyPort = lanProxyPort,
                         )
                         classicTarget = target
                         CoreClassicImport.setRecoveryDesired(target.profileId, target.index, true)
@@ -106,6 +110,8 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
                             strictMode = strictMode,
                             customRulesJson = customRulesBytes,
                             ruDirect = ruDirect,
+                            lanProxyEnabled = lanProxyEnabled,
+                            lanProxyPort = lanProxyPort,
                         )
                         classicTarget = target
                         CoreClassicImport.setRecoveryDesired(target.profileId, target.index, true)
@@ -120,6 +126,8 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
                             strictMode = strictMode,
                             customRulesJson = customRulesBytes,
                             ruDirect = ruDirect,
+                            lanProxyEnabled = lanProxyEnabled,
+                            lanProxyPort = lanProxyPort,
                             cancelled = request.isCancelled,
                         )
                     }
@@ -245,6 +253,8 @@ internal class XrayTunnelEngineAdapter : TunnelEngineAdapter {
                 canonicalProtocol = canonicalProtocol,
                 activeServerFallbackName = fallbackTag,
                 resolvedClassicTarget = classicTarget,
+                lanProxyActive = lanProxyEnabled,
+                lanProxyPort = if (lanProxyEnabled) lanProxyPort else 0,
             )
         } catch (failure: TunnelStageException) {
             close()

@@ -33,6 +33,8 @@ internal data class TunnelStartResult(
     val activeServerFallbackName: String,
     val resolvedClassicTarget: ClassicRecoveryTarget?,
     val stageBeforeFailure: String = "START_ENGINE",
+    val lanProxyActive: Boolean = false,
+    val lanProxyPort: Int = 0,
 )
 
 internal data class EngineStatsSample(

@@ -309,3 +309,55 @@ func TestXrayProtectedSystemDialerResolvesPhysicallyAndBlocksFakeIP(t *testing.T
 		t.Fatalf("expected UDP dest 127.0.0.1:51820, got %s", udpConn.RemoteAddr().String())
 	}
 }
+
+func TestXrayComposeConfigOptInLanProxyLoadsIntoCore(t *testing.T) {
+	eng := New()
+	cfg := baseNeutralCfg(engine.OutboundSpec{
+		Tag: "proxy", Protocol: engine.ProtocolShadowsocks, Server: "192.0.2.20", Port: 8388,
+		Shadowsocks: &engine.ShadowsocksSpec{Method: "aes-256-gcm", Password: "ss-password"},
+	})
+	cfg.LanProxy = &engine.LanProxySpec{Enabled: true, Port: 10808}
+	raw, err := eng.ComposeConfig(cfg)
+	if err != nil {
+		t.Fatalf("ComposeConfig with LanProxy failed: %v", err)
+	}
+	var doc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		Routing  struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Inbounds) != 2 || doc.Inbounds[0]["protocol"] != "socks" || doc.Inbounds[0]["port"] != float64(10808) ||
+		doc.Inbounds[1]["protocol"] != "http" || doc.Inbounds[1]["port"] != float64(10809) {
+		t.Fatalf("unexpected xray lan proxy inbounds: %+v", doc.Inbounds)
+	}
+	// Verify real Xray-core parses and initializes the socks + http inbounds and ACL routing rules.
+	pbCfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("serial.LoadJSONConfig failed: %v\nconfig=%s", err, string(raw))
+	}
+	inst, err := core.New(pbCfg)
+	if err != nil {
+		t.Fatalf("core.New with LAN proxy failed: %v", err)
+	}
+	defer inst.Close()
+
+	// Edge case: port 65535 uses 65534 for secondary HTTP inbound.
+	cfg.LanProxy.Port = 65535
+	rawEdge, err := eng.ComposeConfig(cfg)
+	if err != nil {
+		t.Fatalf("ComposeConfig port 65535 failed: %v", err)
+	}
+	if !strings.Contains(string(rawEdge), `"port":65534`) {
+		t.Fatalf("expected fallback HTTP port 65534 for SOCKS port 65535: %s", string(rawEdge))
+	}
+
+	// Privileged port must be rejected.
+	cfg.LanProxy.Port = 80
+	if _, err := eng.ComposeConfig(cfg); !errors.Is(err, engine.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for port 80, got %v", err)
+	}
+}

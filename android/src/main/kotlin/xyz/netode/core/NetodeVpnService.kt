@@ -236,6 +236,8 @@ class NetodeVpnService : VpnService() {
         CoreStatus.uplinkBps = 0L
         CoreStatus.downlinkBps = 0L
         CoreStatus.connectedSince = 0L
+        CoreStatus.activeLanProxyEnabled = false
+        CoreStatus.activeLanProxyPort = 0
         CoreStatus.phase = "PAUSED"
         val remaining = pauseState.remainingMinutesRoundedUp(System.currentTimeMillis() / 1000L)
         VpnNotification.show(this, ConnectionNotificationState.PAUSED, remaining)
@@ -490,6 +492,8 @@ class NetodeVpnService : VpnService() {
         CoreStatus.uplinkBps = 0L
         CoreStatus.downlinkBps = 0L
         CoreStatus.connectedSince = 0L
+        CoreStatus.activeLanProxyEnabled = false
+        CoreStatus.activeLanProxyPort = 0
         CoreStatus.phase = "STOPPING"
         VpnNotification.update(this, ConnectionNotificationState.STOPPING)
         CoreStatus.savedStartPending = false
@@ -654,6 +658,8 @@ class NetodeVpnService : VpnService() {
             CoreStatus.classicProfileActive = classicTarget != null
             CoreStatus.endpointID = endpoint
             CoreStatus.activeClassicTarget = classicTarget
+            CoreStatus.activeLanProxyEnabled = result.lanProxyActive
+            CoreStatus.activeLanProxyPort = result.lanProxyPort
             CoreStatus.savedStartPending = false
             CoreStatus.connectedSince = System.currentTimeMillis() / 1000L
             CoreStatus.pauseUntil = 0L
@@ -914,6 +920,8 @@ class NetodeVpnService : VpnService() {
                 CoreStatus.savedProfileActive = false
                 CoreStatus.classicProfileActive = false
                 CoreStatus.activeClassicTarget = null
+                CoreStatus.activeLanProxyEnabled = false
+                CoreStatus.activeLanProxyPort = 0
                 CoreStatus.uplinkBps = 0L
                 CoreStatus.downlinkBps = 0L
                 CoreStatus.connectedSince = 0L

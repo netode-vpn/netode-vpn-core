@@ -67,6 +67,11 @@ func ApplyTunnelNetwork(config string, raw []byte, strict bool, presetRaw []byte
 // Russian direct domain suffixes when russianDirect is true and no signed preset is set),
 // and optional LAN CIDRs.
 func ApplyTunnelNetworkV2(config string, raw []byte, strict bool, presetRaw []byte, lanCIDRs string, russianDirect bool) (string, error) {
+	return ApplyTunnelNetworkV3(config, raw, strict, presetRaw, lanCIDRs, russianDirect, false, 0)
+}
+
+// ApplyTunnelNetworkV3 extends ApplyTunnelNetworkV2 with an opt-in LAN mixed proxy inbound.
+func ApplyTunnelNetworkV3(config string, raw []byte, strict bool, presetRaw []byte, lanCIDRs string, russianDirect bool, lanProxyEnabled bool, lanProxyPort int32) (string, error) {
 	if len(lanCIDRs) > 4096 {
 		return "", routing.ErrTunnelRouting
 	}
@@ -74,14 +79,18 @@ func ApplyTunnelNetworkV2(config string, raw []byte, strict bool, presetRaw []by
 	if lanCIDRs != "" {
 		prefixes = strings.Split(lanCIDRs, ",")
 	}
-	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, true, prefixes, russianDirect)
+	lanProxy := routing.LanProxyOptions{
+		Enabled: lanProxyEnabled,
+		Port:    int(lanProxyPort),
+	}
+	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, true, prefixes, russianDirect, lanProxy)
 }
 
 func applyDestinationRules(config string, raw []byte, strict bool, presetRaw []byte, interceptDNS bool, lan []string) (string, error) {
-	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, interceptDNS, lan, false)
+	return applyDestinationRulesWithRu(config, raw, strict, presetRaw, interceptDNS, lan, false, routing.LanProxyOptions{})
 }
 
-func applyDestinationRulesWithRu(config string, raw []byte, strict bool, presetRaw []byte, interceptDNS bool, lan []string, russianDirect bool) (string, error) {
+func applyDestinationRulesWithRu(config string, raw []byte, strict bool, presetRaw []byte, interceptDNS bool, lan []string, russianDirect bool, lanProxy routing.LanProxyOptions) (string, error) {
 	var rules []routing.DestinationRule
 	if len(raw) > 96<<10 || envelope.DecodeStrict(raw, &rules) != nil || rules == nil {
 		return "", routing.ErrInvalidDestinationRule
@@ -104,7 +113,7 @@ func applyDestinationRulesWithRu(config string, raw []byte, strict bool, presetR
 		}
 	}
 	if interceptDNS {
-		return routing.ApplyTunnelNetwork(config, rules, strict, preset, lan)
+		return routing.ApplyTunnelNetworkWithLanProxy(config, rules, strict, preset, lan, lanProxy)
 	}
 	return routing.ApplyDestinationRulesWithPreset(config, rules, strict, preset)
 }

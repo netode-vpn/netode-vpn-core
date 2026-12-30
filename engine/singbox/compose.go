@@ -14,6 +14,7 @@ import (
 const (
 	tagProxy        = "proxy"
 	tagDirect       = "direct"
+	tagLanProxyIn   = "lan-proxy-in"
 	tagShadowTLSOut = "shadowtls-out"
 	tagBootstrapDNS = "bootstrap-dns"
 	tagTunnelDNS    = "netode-dns-vpn"
@@ -98,7 +99,33 @@ func composeSingBoxConfig(cfg engine.NeutralConfig) ([]byte, error) {
 		})
 	}
 
+	lanProxyEnabled := cfg.LanProxy != nil && cfg.LanProxy.Enabled
 	routeRules := []any{}
+	if lanProxyEnabled {
+		routeRules = append(routeRules,
+			map[string]any{
+				"type": "logical",
+				"mode": "and",
+				"rules": []map[string]any{
+					{"inbound": []string{tagLanProxyIn}},
+					{"source_ip_cidr": []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8"}, "invert": true},
+				},
+				"action": "reject",
+			},
+			map[string]any{
+				"inbound": []string{tagLanProxyIn},
+				"ip_cidr": []string{"127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "::1/128", "fe80::/10"},
+				"action":  "reject",
+			},
+		)
+		if !cfg.AllowLAN || cfg.StrictMode {
+			routeRules = append(routeRules, map[string]any{
+				"inbound": []string{tagLanProxyIn},
+				"ip_cidr": []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
+				"action":  "reject",
+			})
+		}
+	}
 	if cfg.Routing.RejectIPv6 {
 		routeRules = append(routeRules, map[string]any{"ip_version": 6, "action": "reject"})
 	}
@@ -138,6 +165,27 @@ func composeSingBoxConfig(cfg engine.NeutralConfig) ([]byte, error) {
 		}
 	}
 
+	inbounds := []any{
+		map[string]any{
+			"type":         "tun",
+			"tag":          "tun-in",
+			"address":      []string{tunAddr},
+			"mtu":          mtu,
+			"auto_route":   true,
+			"strict_route": true,
+			"stack":        "gvisor",
+		},
+	}
+	if lanProxyEnabled {
+		inbounds = append(inbounds, map[string]any{
+			"type":        "mixed",
+			"tag":         tagLanProxyIn,
+			"listen":      "0.0.0.0",
+			"listen_port": cfg.LanProxy.Port,
+			"reuse_addr":  true,
+		})
+	}
+
 	doc := map[string]any{
 		"log": map[string]any{"disabled": true},
 		"dns": map[string]any{
@@ -146,17 +194,7 @@ func composeSingBoxConfig(cfg engine.NeutralConfig) ([]byte, error) {
 			"final":           tagTunnelDNS,
 			"reverse_mapping": false,
 		},
-		"inbounds": []any{
-			map[string]any{
-				"type":         "tun",
-				"tag":          "tun-in",
-				"address":      []string{tunAddr},
-				"mtu":          mtu,
-				"auto_route":   true,
-				"strict_route": true,
-				"stack":        "gvisor",
-			},
-		},
+		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"route": map[string]any{
 			"rules":                   routeRules,
@@ -173,7 +211,7 @@ func composeSingBoxConfig(cfg engine.NeutralConfig) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := verifySingBoxSanitized(raw); err != nil {
+	if err := verifySingBoxSanitized(raw, lanProxyEnabled); err != nil {
 		return nil, err
 	}
 	return raw, nil
@@ -551,7 +589,7 @@ func buildSingBoxTransport(tr *engine.TransportSpec) (map[string]any, error) {
 	}
 }
 
-func verifySingBoxSanitized(raw []byte) error {
+func verifySingBoxSanitized(raw []byte, allowLanProxy bool) error {
 	var parsed struct {
 		Inbounds     []map[string]any `json:"inbounds"`
 		Experimental any              `json:"experimental"`
@@ -562,8 +600,19 @@ func verifySingBoxSanitized(raw []byte) error {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return fmt.Errorf("%w: invalid generated json: %v", engine.ErrInvalidConfig, err)
 	}
-	if len(parsed.Inbounds) != 1 || parsed.Inbounds[0]["type"] != "tun" {
-		return fmt.Errorf("%w: non-TUN inbound detected", engine.ErrInvalidConfig)
+	if !allowLanProxy {
+		if len(parsed.Inbounds) != 1 || parsed.Inbounds[0]["type"] != "tun" {
+			return fmt.Errorf("%w: non-TUN inbound detected", engine.ErrInvalidConfig)
+		}
+	} else {
+		if len(parsed.Inbounds) != 2 || parsed.Inbounds[0]["type"] != "tun" ||
+			parsed.Inbounds[1]["type"] != "mixed" || parsed.Inbounds[1]["tag"] != tagLanProxyIn {
+			return fmt.Errorf("%w: unexpected LAN proxy inbound configuration", engine.ErrInvalidConfig)
+		}
+		portVal, _ := parsed.Inbounds[1]["listen_port"].(float64)
+		if int(portVal) < engine.MinLANProxyPort || int(portVal) > engine.MaxLANProxyPort {
+			return fmt.Errorf("%w: LAN proxy port out of bounds", engine.ErrInvalidConfig)
+		}
 	}
 	if parsed.Experimental != nil {
 		return fmt.Errorf("%w: experimental API section forbidden", engine.ErrInvalidConfig)

@@ -68,6 +68,23 @@ func TestEngineBindParityAcrossBuildTags(t *testing.T) {
 		t.Fatalf("composed config leaked local listener: %s", composed)
 	}
 
+	// Opt-in LAN proxy should validate cleanly across both engine flavors.
+	neutral.LanProxy = &engine.LanProxySpec{Enabled: true, Port: 10808}
+	neutralLanRaw, _ := json.Marshal(neutral)
+	if err := CheckNeutralConfig(neutralLanRaw); err != nil {
+		t.Fatalf("CheckNeutralConfig with opt-in LanProxy failed: %v", err)
+	}
+	composedLan, err := ComposeNeutralConfig(neutralLanRaw)
+	if err != nil {
+		t.Fatalf("ComposeNeutralConfig with opt-in LanProxy failed: %v", err)
+	}
+	if name == "singbox" && !strings.Contains(composedLan, `"tag":"lan-proxy-in"`) {
+		t.Fatalf("singbox config missing lan-proxy-in: %s", composedLan)
+	}
+	if name == "xray" && (!strings.Contains(composedLan, `"tag":"lan-socks-in"`) || !strings.Contains(composedLan, `"tag":"lan-http-in"`)) {
+		t.Fatalf("xray config missing lan-socks-in/lan-http-in: %s", composedLan)
+	}
+
 	// Verify ClassicSubscriptionSummary includes metadata & engine capability flags.
 	rawSub := []byte("vless://00112233-4455-6677-8899-aabbccddeeff@nl.example.com:443?security=tls&type=ws&path=/ws#🇳🇱%20NL-1\n" +
 		"shadowtls://outer:inner@jp.example.com:8443?version=3&sni=www.microsoft.com&inner_protocol=trojan#🇯🇵%20JP-STLS")

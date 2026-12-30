@@ -296,3 +296,40 @@ func TestSingBoxShadowTLSSS2022MultiplexAndFingerprint(t *testing.T) {
 		t.Fatalf("expected custom safari fingerprint, got %s", string(rawCustom))
 	}
 }
+
+func TestSingBoxComposeConfigOptInLanProxyPassesLibboxCheck(t *testing.T) {
+	eng := New()
+	cfg := baseNeutralCfg(engine.OutboundSpec{
+		Tag: "proxy", Protocol: engine.ProtocolShadowsocks, Server: "192.0.2.20", Port: 8388,
+		Shadowsocks: &engine.ShadowsocksSpec{Method: "aes-256-gcm", Password: "ss-password"},
+	})
+	cfg.LanProxy = &engine.LanProxySpec{Enabled: true, Port: 10808}
+	raw, err := eng.ComposeConfig(cfg)
+	if err != nil {
+		t.Fatalf("ComposeConfig with LanProxy failed: %v", err)
+	}
+	if err := libbox.CheckConfig(string(raw)); err != nil {
+		t.Fatalf("libbox.CheckConfig rejected LAN proxy config: %v\nconfig=%s", err, string(raw))
+	}
+	var doc struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		Route    struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Inbounds) != 2 || doc.Inbounds[0]["type"] != "tun" || doc.Inbounds[1]["type"] != "mixed" {
+		t.Fatalf("expected tun + mixed inbounds, got %+v", doc.Inbounds)
+	}
+	if doc.Route.Rules[0]["type"] != "logical" || doc.Route.Rules[0]["action"] != "reject" {
+		t.Fatalf("expected logical RFC1918 ACL rule first, got %+v", doc.Route.Rules[0])
+	}
+
+	// Invalid port must fail validation.
+	cfg.LanProxy.Port = 80
+	if _, err := eng.ComposeConfig(cfg); !errors.Is(err, engine.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for privileged LAN proxy port, got %v", err)
+	}
+}

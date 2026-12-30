@@ -13,7 +13,26 @@ const (
 	MinMTU               = 1280
 	MaxMTU               = 1500
 	DefaultMTU           = 1400
+	DefaultLANProxyPort  = 10808
+	MinLANProxyPort      = 1024
+	MaxLANProxyPort      = 65535
 )
+
+// LanProxySpec configures an opt-in LAN proxy listener (disabled by default)
+// for sharing the active VPN tunnel with devices on the same Wi-Fi/Hotspot LAN.
+type LanProxySpec struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port"`
+}
+
+// HTTPPort returns the secondary HTTP port used by engines without a single-port
+// mixed inbound (such as Xray). Keeps port within [MinLANProxyPort, MaxLANProxyPort].
+func (s LanProxySpec) HTTPPort() int {
+	if s.Port >= MaxLANProxyPort {
+		return s.Port - 1
+	}
+	return s.Port + 1
+}
 
 // NeutralConfig is the single engine-neutral tunnel configuration produced by
 // common/profile, common/subscription, and common/routing and consumed by
@@ -26,6 +45,7 @@ type NeutralConfig struct {
 	Routing     RoutingConfig `json:"routing"`
 	MTU         int           `json:"mtu"`
 	AllowLAN    bool          `json:"allow_lan"`
+	LanProxy    *LanProxySpec `json:"lan_proxy,omitempty"`
 	StrictMode  bool          `json:"strict_mode"`
 	TunAddress  string        `json:"tun_address"` // randomized /30 per installation
 }
@@ -180,6 +200,11 @@ func ValidateNeutralConfig(cfg NeutralConfig) error {
 		prefix, err := netip.ParsePrefix(cfg.TunAddress)
 		if err != nil || !prefix.Addr().Is4() || prefix.Bits() < 24 || prefix.Bits() > 30 {
 			return fmt.Errorf("%w: invalid tun_address %q", ErrInvalidConfig, cfg.TunAddress)
+		}
+	}
+	if cfg.LanProxy != nil && cfg.LanProxy.Enabled {
+		if cfg.LanProxy.Port < MinLANProxyPort || cfg.LanProxy.Port > MaxLANProxyPort {
+			return fmt.Errorf("%w: lan_proxy port %d out of [%d,%d]", ErrInvalidConfig, cfg.LanProxy.Port, MinLANProxyPort, MaxLANProxyPort)
 		}
 	}
 	return nil

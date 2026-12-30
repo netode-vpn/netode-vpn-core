@@ -11,69 +11,151 @@ import android.os.Build
 
 /** Same ID for both services; only the VPN process publishes a tunnel state. */
 internal object VpnNotification {
-    private fun build(service: Service, state: ConnectionNotificationState, pauseMinutesLeft: Int = 0): Notification {
+    private const val BRAND_CYAN_COLOR = 0xFF00F2FF.toInt()
+    private const val REQUEST_LAUNCH = 0
+    private const val REQUEST_PAUSE = 101
+    private const val REQUEST_RESUME = 102
+    private const val REQUEST_DISCONNECT = 103
+
+    private fun ensureChannel(service: Service) {
         val manager = service.getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CONNECTION_NOTIFICATION_CHANNEL,
-                service.getString(R.string.vpn_notification_channel),
-                NotificationManager.IMPORTANCE_LOW,
-            ),
-        )
-        val contentText = when (state) {
-            ConnectionNotificationState.STARTING -> service.getString(R.string.vpn_notification_starting)
-            ConnectionNotificationState.RUNNING -> service.getString(R.string.vpn_notification_running)
-            ConnectionNotificationState.PAUSED -> if (pauseMinutesLeft > 0) {
-                service.getString(R.string.vpn_notification_paused_minutes, pauseMinutesLeft)
-            } else {
-                service.getString(R.string.vpn_notification_paused)
+        runCatching {
+            if (manager.getNotificationChannel(LEGACY_CONNECTION_NOTIFICATION_CHANNEL) != null) {
+                manager.deleteNotificationChannel(LEGACY_CONNECTION_NOTIFICATION_CHANNEL)
             }
-            ConnectionNotificationState.STOPPING -> service.getString(R.string.vpn_notification_stopping)
-            ConnectionNotificationState.RETRYING -> service.getString(R.string.vpn_notification_retrying)
-            ConnectionNotificationState.FAILED -> service.getString(R.string.vpn_notification_failed)
-            ConnectionNotificationState.CHECKING -> service.getString(R.string.vpn_notification_checking)
         }
+        val channel = NotificationChannel(
+            CONNECTION_NOTIFICATION_CHANNEL,
+            service.getString(R.string.vpn_notification_channel),
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            setSound(null, null)
+            enableVibration(false)
+            enableLights(false)
+            setShowBadge(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun strings(service: Service) = VpnNotificationStrings(
+        brandTitle = service.getString(R.string.vpn_notification_title),
+        titleConnected = service.getString(R.string.vpn_notification_title_connected),
+        titleConnectedLan = service.getString(R.string.vpn_notification_title_connected_lan),
+        titleStarting = service.getString(R.string.vpn_notification_title_starting),
+        titlePaused = service.getString(R.string.vpn_notification_title_paused),
+        titleStopping = service.getString(R.string.vpn_notification_title_stopping),
+        titleRetrying = service.getString(R.string.vpn_notification_title_retrying),
+        titleFailed = service.getString(R.string.vpn_notification_title_failed),
+        bodyConnectedFallback = service.getString(R.string.vpn_notification_running),
+        bodyStarting = service.getString(R.string.vpn_notification_starting),
+        bodyPaused = service.getString(R.string.vpn_notification_paused),
+        bodyPausedMinutes = { mins -> service.getString(R.string.vpn_notification_paused_minutes, mins) },
+        bodyStopping = service.getString(R.string.vpn_notification_stopping),
+        bodyRetrying = service.getString(R.string.vpn_notification_retrying),
+        bodyFailed = service.getString(R.string.vpn_notification_failed),
+        bodyChecking = service.getString(R.string.vpn_notification_checking),
+        publicProtectedBody = service.getString(R.string.vpn_notification_public_running),
+    )
+
+    private fun build(service: Service, state: ConnectionNotificationState, pauseMinutesLeft: Int = 0): Notification {
+        ensureChannel(service)
+        val snapshot = VpnNotificationSnapshot(
+            state = state,
+            pauseMinutesLeft = pauseMinutesLeft,
+            activeProfileKind = CoreStatus.activeProfileKind,
+            activeProfileTitle = CoreStatus.activeProfileTitle,
+            activeServerName = CoreStatus.activeServerName,
+            activeProtocol = CoreStatus.activeProtocol,
+            lanProxyActive = CoreStatus.activeLanProxyEnabled,
+            connectedSinceEpochSec = CoreStatus.connectedSince,
+        )
+        val model = formatVpnNotification(snapshot, strings(service))
+
+        val publicNotification = Notification.Builder(service, CONNECTION_NOTIFICATION_CHANNEL)
+            .setSmallIcon(R.drawable.ic_stat_netode_shield)
+            .setColor(BRAND_CYAN_COLOR)
+            .setContentTitle(model.publicTitle)
+            .setContentText(model.publicBody)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .build()
+
         val notification = Notification.Builder(service, CONNECTION_NOTIFICATION_CHANNEL)
-            .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle(service.getString(R.string.vpn_notification_title))
-            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_stat_netode_shield)
+            .setColor(BRAND_CYAN_COLOR)
+            .setContentTitle(model.title)
+            .setContentText(model.body)
+            .setCategory(Notification.CATEGORY_SERVICE)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setOngoing(true)
+            .setShowWhen(model.showChronometer)
+            .setUsesChronometer(model.showChronometer)
+            .setBadgeIconType(if (model.showBadge) Notification.BADGE_ICON_SMALL else Notification.BADGE_ICON_NONE)
+            .setNumber(if (model.showBadge) 1 else 0)
 
-        if (state == ConnectionNotificationState.RUNNING) {
-            val pauseIntent = Intent(service, NetodeVpnService::class.java)
-                .setAction(NetodeVpnService.PAUSE_VPN)
-                .putExtra(NetodeVpnService.EXTRA_PAUSE_MINUTES, 5)
-            val pausePending = PendingIntent.getForegroundService(
-                service,
-                101,
-                pauseIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            notification.addAction(
-                Notification.Action.Builder(
-                    null,
-                    service.getString(R.string.vpn_notification_action_pause),
-                    pausePending,
-                ).build(),
-            )
-        } else if (state == ConnectionNotificationState.PAUSED) {
-            val resumeIntent = Intent(service, NetodeVpnService::class.java)
-                .setAction(NetodeVpnService.RESUME_VPN)
-            val resumePending = PendingIntent.getForegroundService(
-                service,
-                102,
-                resumeIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            notification.addAction(
-                Notification.Action.Builder(
-                    null,
-                    service.getString(R.string.vpn_notification_action_resume),
-                    resumePending,
-                ).build(),
-            )
+        if (model.showChronometer && model.whenMillis > 0L) {
+            notification.setWhen(model.whenMillis)
+        }
+
+        for (action in model.actions) {
+            when (action) {
+                VpnNotificationActionKind.PAUSE_5M -> {
+                    val pauseIntent = Intent(service, NetodeVpnService::class.java)
+                        .setAction(NetodeVpnService.PAUSE_VPN)
+                        .putExtra(NetodeVpnService.EXTRA_PAUSE_MINUTES, 5)
+                    val pausePending = PendingIntent.getForegroundService(
+                        service,
+                        REQUEST_PAUSE,
+                        pauseIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    notification.addAction(
+                        Notification.Action.Builder(
+                            null,
+                            service.getString(R.string.vpn_notification_action_pause),
+                            pausePending,
+                        ).build(),
+                    )
+                }
+                VpnNotificationActionKind.RESUME -> {
+                    val resumeIntent = Intent(service, NetodeVpnService::class.java)
+                        .setAction(NetodeVpnService.RESUME_VPN)
+                    val resumePending = PendingIntent.getForegroundService(
+                        service,
+                        REQUEST_RESUME,
+                        resumeIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    notification.addAction(
+                        Notification.Action.Builder(
+                            null,
+                            service.getString(R.string.vpn_notification_action_resume),
+                            resumePending,
+                        ).build(),
+                    )
+                }
+                VpnNotificationActionKind.DISCONNECT -> {
+                    // Use getService (not getForegroundService) because STOP tears down the service without calling startForeground().
+                    val stopIntent = Intent(service, NetodeVpnService::class.java)
+                        .setAction(NetodeVpnService.STOP)
+                    val stopPending = PendingIntent.getService(
+                        service,
+                        REQUEST_DISCONNECT,
+                        stopIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    notification.addAction(
+                        Notification.Action.Builder(
+                            null,
+                            service.getString(R.string.vpn_notification_action_disconnect),
+                            stopPending,
+                        ).build(),
+                    )
+                }
+            }
         }
 
         service.packageManager.getLaunchIntentForPackage(service.packageName)?.let { intent ->
@@ -81,7 +163,7 @@ internal object VpnNotification {
             notification.setContentIntent(
                 PendingIntent.getActivity(
                     service,
-                    0,
+                    REQUEST_LAUNCH,
                     intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 ),

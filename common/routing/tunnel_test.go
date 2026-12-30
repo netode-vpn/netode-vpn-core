@@ -112,3 +112,65 @@ func TestApplyIPv6RulesRequireKnownTunnelRejectPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestTunnelLanProxyAddsMixedInboundAndACLOnlyWhenEnabled(t *testing.T) {
+	const base = `{"inbounds":[{"type":"tun","tag":"tun-in","address":["100.96.0.1/30"]}],"route":{"rules":[{"ip_version":6,"action":"reject"},{"ip_cidr":["198.18.0.0/15"],"action":"reject"}],"final":"proxy","auto_detect_interface":true},"outbounds":[{"tag":"proxy"}]}`
+
+	// Disabled (default): zero mixed inbound and zero ACL rules.
+	disabled, err := ApplyTunnelNetworkWithLanProxy(base, nil, false, CloudPreset{}, nil, LanProxyOptions{Enabled: false, Port: 10808})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(disabled, `"type":"mixed"`) || strings.Contains(disabled, lanProxyInboundTag) {
+		t.Fatalf("disabled lan proxy leaked mixed inbound: %s", disabled)
+	}
+
+	// Enabled on valid port: adds mixed inbound at index 1 + RFC1918 source ACL + anti-SSRF reject before existing rules.
+	enabled, err := ApplyTunnelNetworkWithLanProxy(base, nil, false, CloudPreset{}, nil, LanProxyOptions{Enabled: true, Port: 10808})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Inbounds []map[string]any `json:"inbounds"`
+		Route    struct {
+			Rules []map[string]any `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal([]byte(enabled), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Inbounds) != 2 || parsed.Inbounds[0]["type"] != "tun" || parsed.Inbounds[1]["type"] != "mixed" {
+		t.Fatalf("unexpected inbounds: %+v", parsed.Inbounds)
+	}
+	if parsed.Inbounds[1]["tag"] != lanProxyInboundTag || parsed.Inbounds[1]["listen"] != "0.0.0.0" || parsed.Inbounds[1]["listen_port"] != float64(10808) {
+		t.Fatalf("unexpected mixed inbound fields: %+v", parsed.Inbounds[1])
+	}
+	if len(parsed.Route.Rules) < 3 || parsed.Route.Rules[0]["type"] != "logical" || parsed.Route.Rules[0]["mode"] != "and" || parsed.Route.Rules[0]["action"] != "reject" {
+		t.Fatalf("expected leading logical RFC1918 ACL rule, got: %+v", parsed.Route.Rules)
+	}
+	if !strings.Contains(enabled, `"100.64.0.0/10"`) || !strings.Contains(enabled, `"127.0.0.0/8"`) {
+		t.Fatalf("missing anti-SSRF block in enabled lan proxy config: %s", enabled)
+	}
+
+	// Strict mode still allows opt-in LAN proxy inbound, but keeps zero direct outbound.
+	strictCfg, err := ApplyTunnelNetworkWithLanProxy(base, []DestinationRule{{Domain, "example.ru", Direct}}, true, CloudPreset{}, []string{"192.168.1.0/24"}, LanProxyOptions{Enabled: true, Port: 10808})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strictCfg, lanProxyInboundTag) || strings.Contains(strictCfg, "local-network") || strings.Contains(strictCfg, directOutbound) {
+		t.Fatalf("unexpected strict mode lan proxy config: %s", strictCfg)
+	}
+
+	// Invalid ports are rejected.
+	for _, badPort := range []int{0, 80, 1023, 65536} {
+		if _, err := ApplyTunnelNetworkWithLanProxy(base, nil, false, CloudPreset{}, nil, LanProxyOptions{Enabled: true, Port: badPort}); err != ErrTunnelRouting {
+			t.Errorf("accepted invalid lan proxy port %d: %v", badPort, err)
+		}
+	}
+
+	// Base config with pre-injected extra inbound is rejected.
+	const tainted = `{"inbounds":[{"type":"tun","address":["100.96.0.1/30"]},{"type":"socks","listen_port":1080}],"route":{"rules":[],"final":"proxy","auto_detect_interface":true},"outbounds":[{"tag":"proxy"}]}`
+	if _, err := ApplyTunnelNetworkWithLanProxy(tainted, nil, false, CloudPreset{}, nil, LanProxyOptions{Enabled: true, Port: 10808}); err != ErrTunnelRouting {
+		t.Fatalf("accepted tainted base config with extra inbound: %v", err)
+	}
+}

@@ -18,6 +18,7 @@ internal object LocalCoreRequestValidator {
         "classic_link_take",
         "set_russian_sites_direct",
         "set_kill_switch_soft",
+        "set_network_lan_proxy",
     )
 
     fun isPlatformOp(op: String): Boolean = op in platformOps
@@ -47,6 +48,15 @@ internal object LocalCoreRequestValidator {
             "classic_preferences" -> validateClassicPreferences(params)
             "set_russian_sites_direct", "set_kill_switch_soft" -> {
                 params.length() == 1 && params.opt("enabled") is Boolean
+            }
+            "set_network_lan_proxy" -> {
+                val rev = params.opt("expected_revision")
+                val enabled = params.opt("enabled")
+                val port = params.opt("port")
+                params.length() == 3 &&
+                    rev is Number && rev.toLong() in 0..9_007_199_254_740_991L &&
+                    enabled is Boolean &&
+                    port is Int && port in CoreNetworkSettings.MIN_LAN_PROXY_PORT..CoreNetworkSettings.MAX_LAN_PROXY_PORT
             }
             else -> false
         }
