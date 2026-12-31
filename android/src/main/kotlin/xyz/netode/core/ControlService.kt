@@ -435,7 +435,11 @@ class ControlService : Service() {
                 "session_job_status" -> reply.put("data", CoreSession.status(request.getJSONObject("params").getString("job_id")))
                 "subscription_link_take" -> reply.put("data", CoreSession.takeSubscriptionLink(request.getJSONObject("params").getString("job_id")))
                 "session_subscription_link" -> reply.put("code", "ACCEPTED").put("data", CoreSession.start(this, request))
-                "session_support_list", "session_support_open" -> reply.put("code", "ACCEPTED").put("data", CoreSession.start(this, request))
+                "session_support_list", "session_support_open",
+                "session_support_v2_list", "session_support_v2_thread",
+                "session_support_v2_create", "session_support_v2_reply",
+                "session_support_v2_upload_attachment", "session_support_v2_download_attachment" ->
+                    reply.put("code", "ACCEPTED").put("data", CoreSession.start(this, request))
                 "session_account_close", "session_account_close_tg_start", "session_account_close_tg_poll" ->
                     reply.put("code", "ACCEPTED").put("data", CoreSession.start(this, request))
                 "cancel_session" -> reply.put("code", CoreSession.cancel(request.getJSONObject("params").getString("job_id")))

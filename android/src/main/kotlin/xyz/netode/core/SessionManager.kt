@@ -48,7 +48,8 @@ internal class SessionManager(context: Context, val file: File, alias: String,
     private val inventoryCache=SubscriptionCache(context,File(file.parentFile,file.name+".subscriptions"),alias,identity.thumb,inventory=true)
     private val checkoutJournal=CheckoutJournal(context,File(file.parentFile,file.name+".checkout"),"$alias-checkout",identity.thumb)
     private val emailStore=EmailVerificationStore(context,File(file.parentFile,file.name+".email"),"$alias-email",identity.thumb)
-    private val supportReplyNotifications = SupportReplyNotifications(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val supportReplyNotifications = SupportReplyNotifications(appContext)
     private val store=CoreSecureStore(context,file,"$alias-state","netode-mobile-session",
         tag={ MessageDigest.getInstance("SHA-256").digest(identity.thumb.toByteArray()) })
     private fun empty()=JSONObject().put("v",1).put("thumb",identity.thumb).put("tokens",JSONObject.NULL)
@@ -1249,6 +1250,203 @@ internal class SessionManager(context: Context, val file: File, alias: String,
                 if (!cancelled()) runCatching { supportReplyNotifications.sync(tokens.getString("account"), tickets) }
                 "OK" to tickets
             } finally { body.fill(0); result.remove("body") }
+        }
+    }
+
+    fun supportV2List(cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_list")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", "")
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val payload = JSONObject(String(body, Charsets.UTF_8))
+                val tickets = payload.getJSONArray("tickets")
+                if (!cancelled()) runCatching { supportReplyNotifications.syncV2(tokens.getString("account"), tickets) }
+                "OK" to JSONObject().put("tickets", tickets)
+            } finally { body.fill(0); result.remove("body") }
+        }
+    }
+
+    fun supportV2Thread(ticketId: String, cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_thread")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", "").put("ticket_id", ticketId)
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val payload = JSONObject(String(body, Charsets.UTF_8))
+                "OK" to JSONObject()
+                    .put("ticket", payload.getJSONObject("ticket"))
+                    .put("messages", payload.getJSONArray("messages"))
+            } finally { body.fill(0); result.remove("body") }
+        }
+    }
+
+    fun supportV2Create(params: JSONObject, cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_create")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", params.getString("idempotency_key"))
+                .put("subject", params.getString("subject"))
+                .put("message", params.optString("message", ""))
+                .put("attachment_ids", params.optJSONArray("attachment_ids") ?: org.json.JSONArray())
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val payload = JSONObject(String(body, Charsets.UTF_8))
+                "OK" to JSONObject()
+                    .put("ticket", payload.getJSONObject("ticket"))
+                    .put("messages", payload.getJSONArray("messages"))
+            } finally { body.fill(0); result.remove("body") }
+        }
+    }
+
+    fun supportV2Reply(params: JSONObject, cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_reply")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", params.getString("idempotency_key"))
+                .put("ticket_id", params.getString("ticket_id"))
+                .put("message", params.optString("message", ""))
+                .put("attachment_ids", params.optJSONArray("attachment_ids") ?: org.json.JSONArray())
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val payload = JSONObject(String(body, Charsets.UTF_8))
+                "OK" to JSONObject()
+                    .put("ticket", payload.getJSONObject("ticket"))
+                    .put("messages", payload.getJSONArray("messages"))
+            } finally { body.fill(0); result.remove("body") }
+        }
+    }
+
+    fun supportV2UploadAttachment(params: JSONObject, cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        val uploadName = params.getString("upload_name")
+        check(Regex("^[a-zA-Z0-9._-]{1,80}$").matches(uploadName) && !uploadName.contains("..")) {
+            "SUPPORT_ATTACHMENT_INVALID"
+        }
+        val uploadDir = appContext.cacheDir.resolve("support-upload")
+        val targetFile = uploadDir.resolve(uploadName)
+        check(targetFile.canonicalFile.parentFile == uploadDir.canonicalFile && targetFile.isFile) {
+            "SUPPORT_ATTACHMENT_INVALID"
+        }
+        val contentType = params.getString("content_type")
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_upload_attachment")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", "")
+                .put("upload_path", targetFile.canonicalPath)
+                .put("content_type", contentType)
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val payload = JSONObject(String(body, Charsets.UTF_8))
+                "OK" to payload.getJSONObject("attachment")
+            } finally {
+                body.fill(0)
+                result.remove("body")
+            }
+        }
+    }
+
+    fun supportV2DownloadAttachment(attachmentId: String, cancelled: () -> Boolean): Pair<String, JSONObject?> = runBlocking {
+        check(Regex("^[0-9a-f]{32}$").matches(attachmentId)) { "SUPPORT_ATTACHMENT_INVALID" }
+        val mediaDir = appContext.cacheDir.resolve("support-media").apply { mkdirs() }
+        val cached = mediaDir.resolve("$attachmentId.img")
+        if (cached.isFile && cached.length() >= 12L) {
+            cached.setLastModified(System.currentTimeMillis())
+            return@runBlocking "OK" to JSONObject().put("path", cached.absolutePath)
+        }
+        lock.withLock {
+            val state = read()
+            val tokens = productionAccountTokens(state)
+            check(state.isNull("pending")) { "SESSION_OPERATION_PENDING" }
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            if (tokens.getLong("expires") <= now() + 60) return@withLock "SESSION_REFRESH_REQUIRED" to null
+            val request = JSONObject().put("operation", "support_v2_download_attachment")
+                .put("_realm", "production").put("access", tokens.getString("access"))
+                .put("refresh", "").put("grant", "").put("subscription_id", "")
+                .put("idempotency_key", "")
+                .put("attachment_id", attachmentId)
+            val result = wire.execute(request, identity)
+            check(!cancelled()) { "SESSION_CANCELLED" }
+            val code = result.getString("code")
+            if (code != "OK") return@withLock code to null
+            val body = android.util.Base64.decode(result.getString("body"), android.util.Base64.NO_WRAP)
+            try {
+                val tmp = mediaDir.resolve("$attachmentId.tmp")
+                tmp.writeBytes(body)
+                if (!tmp.renameTo(cached)) {
+                    cached.writeBytes(body)
+                    tmp.delete()
+                }
+                pruneSupportMediaCache(mediaDir)
+                "OK" to JSONObject().put("path", cached.absolutePath)
+            } finally {
+                body.fill(0)
+                result.remove("body")
+            }
+        }
+    }
+
+    private fun pruneSupportMediaCache(dir: java.io.File) {
+        val cutoff = System.currentTimeMillis() - 7L * 24L * 60L * 60L * 1000L
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        var total = 0L
+        for (file in files) {
+            if (file.lastModified() < cutoff || total > 50L * 1024L * 1024L) {
+                file.delete()
+            } else {
+                total += file.length()
+            }
         }
     }
 

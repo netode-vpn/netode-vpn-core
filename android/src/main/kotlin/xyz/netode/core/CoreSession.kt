@@ -295,6 +295,31 @@ internal object CoreSession {
                         synchronized(jobs) { if (job.state != "CANCELLED") job.supportTickets = response.second }
                         response.first
                     }
+                    "session_support_v2_list",
+                    "session_support_v2_thread",
+                    "session_support_v2_create",
+                    "session_support_v2_reply",
+                    "session_support_v2_upload_attachment",
+                    "session_support_v2_download_attachment" -> {
+                        val params = request.getJSONObject("params")
+                        fun executeV2(): Pair<String, JSONObject?> = when (job.operation) {
+                            "session_support_v2_list" -> m.supportV2List(cancelled)
+                            "session_support_v2_thread" -> m.supportV2Thread(params.getString("ticket_id"), cancelled)
+                            "session_support_v2_create" -> m.supportV2Create(params, cancelled)
+                            "session_support_v2_reply" -> m.supportV2Reply(params, cancelled)
+                            "session_support_v2_upload_attachment" -> m.supportV2UploadAttachment(params, cancelled)
+                            "session_support_v2_download_attachment" -> m.supportV2DownloadAttachment(params.getString("attachment_id"), cancelled)
+                            else -> error("INVALID_REQUEST")
+                        }
+                        var response = executeV2()
+                        if (response.first == "SESSION_REFRESH_REQUIRED" || response.first == "AUTH_REQUIRED") {
+                            val refreshed = m.refresh(cancelled, force = response.first == "AUTH_REQUIRED")
+                            response = if (refreshed in setOf("SESSION_UPDATED", "SESSION_ACCOUNT_UPDATED", "SESSION_UNCHANGED"))
+                                executeV2() else refreshed to null
+                        }
+                        synchronized(jobs) { if (job.state != "CANCELLED") job.v1Reply = response.second }
+                        response.first
+                    }
                     "session_billing_quote" -> m.billing(request.getJSONObject("params"),cancelled)
                     "session_checkout_create" -> m.checkout("create",cancelled)
                     "session_checkout_resume" -> m.checkout("resume",cancelled)

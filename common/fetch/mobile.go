@@ -54,9 +54,14 @@ type MobileRequest struct {
 	CatalogRevision string `json:"catalog_revision,omitempty"`
 	QuoteID         string `json:"quote_id,omitempty"`
 	CheckoutID      string `json:"checkout_id,omitempty"`
-	Subject         string `json:"subject,omitempty"`
-	Message         string `json:"message,omitempty"`
-	AmountMinor     int64  `json:"amount_minor,omitempty"`
+	Subject         string   `json:"subject,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	TicketID        string   `json:"ticket_id,omitempty"`
+	AttachmentID    string   `json:"attachment_id,omitempty"`
+	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
+	UploadPath      string   `json:"upload_path,omitempty"`
+	ContentType     string   `json:"content_type,omitempty"`
+	AmountMinor     int64    `json:"amount_minor,omitempty"`
 	Currency        string `json:"currency,omitempty"`
 	Confirm         bool   `json:"confirm,omitempty"`
 	SessionID       string `json:"session_id,omitempty"`
@@ -204,6 +209,21 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 	if r.Operation == "support_open" {
 		fields = append(fields, "subject", "message")
 	}
+	if r.Operation == "support_v2_thread" {
+		fields = append(fields, "ticket_id")
+	}
+	if r.Operation == "support_v2_create" {
+		fields = append(fields, "subject", "message", "attachment_ids")
+	}
+	if r.Operation == "support_v2_reply" {
+		fields = append(fields, "ticket_id", "message", "attachment_ids")
+	}
+	if r.Operation == "support_v2_upload_attachment" {
+		fields = append(fields, "upload_path", "content_type")
+	}
+	if r.Operation == "support_v2_download_attachment" {
+		fields = append(fields, "attachment_id")
+	}
 	if r.Operation == "balance_pay" {
 		fields = append(fields, "plan_id", "catalog_revision")
 	}
@@ -255,6 +275,35 @@ func ParseMobile(raw []byte) (MobileRequest, error) {
 		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" ||
 			r.Operation == "support_list" && r.Idempotency != "" ||
 			r.Operation == "support_open" && !ValidSupportInput(r.Subject, r.Message, r.Idempotency) {
+			return r, ErrPolicy
+		}
+	case "support_v2_list":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" {
+			return r, ErrPolicy
+		}
+	case "support_v2_thread":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" ||
+			!parsePositiveTicketID(r.TicketID) {
+			return r, ErrPolicy
+		}
+	case "support_v2_create":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" ||
+			!ValidSupportV2Create(r.Subject, r.Message, r.AttachmentIDs, r.Idempotency) {
+			return r, ErrPolicy
+		}
+	case "support_v2_reply":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" ||
+			!ValidSupportV2Reply(r.TicketID, r.Message, r.AttachmentIDs, r.Idempotency) {
+			return r, ErrPolicy
+		}
+	case "support_v2_upload_attachment":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" ||
+			!ValidSupportMediaContentType(r.ContentType) || r.UploadPath == "" || len(r.UploadPath) > 512 {
+			return r, ErrPolicy
+		}
+	case "support_v2_download_attachment":
+		if r.Access == "" || r.Refresh != "" || r.Grant != "" || r.Subscription != "" || r.Idempotency != "" ||
+			!validSupportAttachmentID(r.AttachmentID) {
 			return r, ErrPolicy
 		}
 	case "trial_offer", "trial_activate":
@@ -443,6 +492,9 @@ func ValidateMobileRealm(realm, operation string, edges []Edge) error {
 		"devices": "production", "device_revoke": "production",
 		"subscription_link": "production",
 		"support_list":      "production", "support_open": "production",
+		"support_v2_list":   "production", "support_v2_thread": "production",
+		"support_v2_create": "production", "support_v2_reply": "production",
+		"support_v2_upload_attachment": "production", "support_v2_download_attachment": "production",
 		"tg_start": "production", "tg_poll": "production", "pair_claim": "production", "pair_poll": "production",
 		"tg_link_start": "production", "tg_link_poll": "production",
 		"tg_link_code": "production", "tg_link_code_status": "production",
@@ -503,7 +555,13 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 	} else if r.Operation == "account_info" || r.Operation == "devices" || r.Operation == "device_revoke" || r.Operation == "email_resend" || r.Operation == "email_password" || r.Operation == "password_change" || r.Operation == "register" || r.Operation == "telegram_code" || r.Operation == "google" || r.Operation == "google_link" || strings.HasPrefix(r.Operation, "tg_") || r.Operation == "password_login" || r.Operation == "select" || r.Operation == "billing_plans" || r.Operation == "billing_quote" || strings.HasPrefix(r.Operation, "checkout_") || strings.HasPrefix(r.Operation, "pair_") || isV1MobileOperation(r.Operation) {
 		return result // Production requires an explicitly selected realm.
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	overallTimeout := 20 * time.Second
+	attemptTimeout := 8 * time.Second
+	if r.Operation == "support_v2_upload_attachment" || r.Operation == "support_v2_download_attachment" {
+		overallTimeout = 35 * time.Second
+		attemptTimeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, overallTimeout)
 	defer cancel()
 	result.Code = "FETCH_UNAVAILABLE"
 	count := 0
@@ -534,7 +592,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 						result.Code = contextCode(ctx)
 						return result
 					}
-					attempt, stop := context.WithTimeout(ctx, 8*time.Second)
+					attempt, stop := context.WithTimeout(ctx, attemptTimeout)
 					body, status, retry, next, code := c.mobileAttempt(attempt, r, sign, nonce, node, edge, edge.Addresses[ai])
 					stop()
 					if ctx.Err() != nil {
@@ -570,7 +628,7 @@ func (c Client) RunMobile(ctx context.Context, r MobileRequest, sign MobileProof
 						challenge--
 						continue
 					}
-					if code == "TELEGRAM_AUTH_EXPIRED" || code == "TELEGRAM_AUTH_UNAVAILABLE" || code == "TELEGRAM_LINK_CONFLICT" || strings.HasPrefix(code, "PAIRING_") || strings.HasPrefix(code, "TRIAL_") || strings.HasPrefix(code, "ACCOUNT_CLOSURE_") {
+					if code == "TELEGRAM_AUTH_EXPIRED" || code == "TELEGRAM_AUTH_UNAVAILABLE" || code == "TELEGRAM_LINK_CONFLICT" || strings.HasPrefix(code, "PAIRING_") || strings.HasPrefix(code, "TRIAL_") || strings.HasPrefix(code, "ACCOUNT_CLOSURE_") || strings.HasPrefix(code, "SUPPORT_") {
 						result.Code, result.HTTPStatus = code, status
 						return result
 					}
@@ -658,6 +716,33 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	case "support_open":
 		path = SupportPath
 		body, _ = json.Marshal(map[string]string{"subject": r.Subject, "message": r.Message})
+	case "support_v2_list":
+		method, path = http.MethodGet, SupportV2TicketsPath
+	case "support_v2_thread":
+		method, path = http.MethodGet, supportV2TicketPath(r.TicketID)
+	case "support_v2_create":
+		path = SupportV2TicketsPath
+		atts := r.AttachmentIDs
+		if atts == nil {
+			atts = []string{}
+		}
+		body, _ = json.Marshal(map[string]any{"subject": r.Subject, "message": r.Message, "attachment_ids": atts})
+	case "support_v2_reply":
+		path = supportV2MessagesPath(r.TicketID)
+		atts := r.AttachmentIDs
+		if atts == nil {
+			atts = []string{}
+		}
+		body, _ = json.Marshal(map[string]any{"message": r.Message, "attachment_ids": atts})
+	case "support_v2_upload_attachment":
+		path = SupportV2AttachmentsPath
+		var readErr error
+		body, readErr = readSupportUploadFile(r.UploadPath, r.ContentType)
+		if readErr != nil {
+			return nil, 0, 0, "", "SUPPORT_ATTACHMENT_INVALID"
+		}
+	case "support_v2_download_attachment":
+		method, path = http.MethodGet, supportV2AttachmentPath(r.AttachmentID)
 	case "trial_offer", "trial_activate":
 		path = "/api/m/v1/billing/trial"
 		if r.Operation == "trial_offer" {
@@ -800,7 +885,11 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 		return nil, 0, 0, "", "FETCH_POLICY_REJECTED"
 	}
 	req.GetBody = nil
-	req.Header.Set("Accept", "application/json")
+	if r.Operation == "support_v2_download_attachment" {
+		req.Header.Set("Accept", "image/jpeg, image/png, image/webp")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 	req.Header.Set("Accept-Encoding", "identity")
 	if !anonymousConsultant {
 		req.Header.Set("DPoP", proof)
@@ -824,7 +913,11 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 		req.Header.Set("X-Netode-App-Version", base64.RawURLEncoding.EncodeToString([]byte(r.AppVersion)))
 	}
 	if method == http.MethodPost || method == http.MethodPatch {
-		req.Header.Set("Content-Type", "application/json")
+		if r.Operation == "support_v2_upload_attachment" {
+			req.Header.Set("Content-Type", r.ContentType)
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		if r.Idempotency != "" {
 			req.Header.Set("Idempotency-Key", r.Idempotency)
 		}
@@ -843,6 +936,12 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	limit := int64(16384)
 	if strings.HasPrefix(r.Operation, "support_") {
 		limit = supportLimit
+	}
+	if r.Operation == "support_v2_list" || r.Operation == "support_v2_thread" || r.Operation == "support_v2_create" || r.Operation == "support_v2_reply" {
+		limit = supportV2ThreadLimit
+	}
+	if r.Operation == "support_v2_download_attachment" && res.StatusCode == http.StatusOK {
+		limit = supportV2DownloadLimit
 	}
 	if r.Operation == "devices" || r.Operation == "device_revoke" || r.Operation == "referral_list" || r.Operation == "consultant_chat" {
 		limit = 32768
@@ -875,6 +974,15 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 			}
 		}
 		media, _, mediaError := mime.ParseMediaType(res.Header.Get("Content-Type"))
+		if r.Operation == "support_v2_download_attachment" {
+			nosniff := strings.EqualFold(strings.TrimSpace(res.Header.Get("X-Content-Type-Options")), "nosniff")
+			if !noStore || !nosniff || mediaError != nil || !ValidSupportMediaContentType(media) ||
+				len(res.Header.Values("Content-Type")) != 1 || len(res.Header.Values("Content-Encoding")) > 1 {
+				clear(data)
+				return nil, res.StatusCode, 0, "", "FETCH_RESPONSE_REJECTED"
+			}
+			return data, res.StatusCode, 0, "", "OK"
+		}
 		if !noStore || mediaError != nil || media != "application/json" || len(res.Header.Values("Content-Type")) != 1 || len(res.Header.Values("Content-Encoding")) > 1 {
 			clear(data)
 			return nil, res.StatusCode, 0, "", "FETCH_RESPONSE_REJECTED"
@@ -884,16 +992,35 @@ func (c Client) mobileAttempt(ctx context.Context, r MobileRequest, sign MobileP
 	defer clear(data)
 	code := "FETCH_HTTP_FAILED"
 	retry := 0
-	if res.StatusCode == 400 || res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 409 ||
+	if res.StatusCode == 400 || res.StatusCode == 401 || res.StatusCode == 403 || res.StatusCode == 404 || res.StatusCode == 409 ||
 		((r.Operation == "google" || r.Operation == "google_link" || r.Operation == "email_password" || r.Operation == "password_change") && res.StatusCode == 503) ||
 		(strings.HasPrefix(r.Operation, "tg_") && (res.StatusCode == 410 || res.StatusCode == 503)) ||
 		(strings.HasPrefix(r.Operation, "pair_") && res.StatusCode == 503) ||
-		(strings.HasPrefix(r.Operation, "account_close_") && (res.StatusCode == 410 || res.StatusCode == 503)) {
+		(strings.HasPrefix(r.Operation, "account_close_") && (res.StatusCode == 410 || res.StatusCode == 503)) ||
+		(isSupportV2Operation(r.Operation) && (res.StatusCode == 410 || res.StatusCode == 413 || res.StatusCode == 415 || res.StatusCode == 503)) {
 		var failure struct {
 			V     int    `json:"v"`
 			Error string `json:"error"`
 		}
 		if envelope.DecodeStrict(data, &failure) == nil && envelope.ExactMembers(data, "v", "error") == nil && failure.V == 1 {
+			if isSupportV2Operation(r.Operation) {
+				statuses := map[string]struct {
+					status int
+					code   string
+				}{
+					"ticket_not_found":       {404, "SUPPORT_TICKET_NOT_FOUND"},
+					"attachment_not_found":   {404, "SUPPORT_ATTACHMENT_NOT_FOUND"},
+					"attachment_expired":     {410, "SUPPORT_ATTACHMENT_EXPIRED"},
+					"ticket_closed":          {409, "SUPPORT_TICKET_CLOSED"},
+					"invalid_attachment":     {400, "SUPPORT_ATTACHMENT_INVALID"},
+					"attachment_too_large":   {413, "SUPPORT_ATTACHMENT_TOO_LARGE"},
+					"unsupported_media_type": {415, "SUPPORT_ATTACHMENT_UNSUPPORTED"},
+					"support_unavailable":    {503, "SUPPORT_UNAVAILABLE"},
+				}
+				if mapped, ok := statuses[failure.Error]; ok && mapped.status == res.StatusCode {
+					return nil, res.StatusCode, 0, "", mapped.code
+				}
+			}
 			if strings.HasPrefix(r.Operation, "account_close_") {
 				statuses := map[string]int{
 					"account_closure_incorrect_password": 409, "account_closure_reauth_unavailable": 409,

@@ -17,7 +17,7 @@ import java.util.concurrent.RejectedExecutionException
 internal object CoreFetch {
     private val updateOperations = setOf("app_update_manifest", "app_update_apk")
     private val publicOperations = setOf("api_health", "registration_caps", "diagnostic_report", "anonymous_support", "app_update_policy", "reachability_telemetry") + updateOperations
-    private class Job(var session: FetchSession?, val operation: String) {
+    private class Job(var session: FetchSession?, val operation: String, val updateSha256: String? = null) {
         var metadata: xyz.netode.netapi.MetadataSession?=null
         var state = "RUNNING"
         var finishedAt = 0L
@@ -71,7 +71,8 @@ internal object CoreFetch {
         }
         check(BuildConfig.DEBUG || operation != "lab_trace") { "FETCH_POLICY_REJECTED" }
         val typed=if(publicRequest)request.toString().toByteArray() else null
-        val job = Job(if(publicRequest)null else CoreRuntime.newFetch(request.toString().toByteArray(), FetchNetwork(context.applicationContext)), operation)
+        val updateSha256 = if (operation == "app_update_apk") params.optString("sha256", "").lowercase().takeIf { it.length == 64 } else null
+        val job = Job(if(publicRequest)null else CoreRuntime.newFetch(request.toString().toByteArray(), FetchNetwork(context.applicationContext)), operation, updateSha256)
         jobs[id] = job
         if(operation in setOf("api_health", "registration_caps", "app_update_manifest", "app_update_policy"))cooldown[operation]=SystemClock.elapsedRealtime()+5000L
         if(publicRequest)android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
@@ -147,7 +148,7 @@ internal object CoreFetch {
             }
             val session = checkNotNull(job.session)
             val result = if (job.operation == "app_update_apk") {
-                val destination = DirectAppUpdate.pending(context)
+                val destination = DirectAppUpdate.pending(context, job.updateSha256)
                 val directory = checkNotNull(destination.parentFile)
                 check(directory.isDirectory || directory.mkdirs()) { "UPDATE_STORAGE_FAILED" }
                 val file = File.createTempFile("download-", ".part", directory)
@@ -159,6 +160,7 @@ internal object CoreFetch {
                     job.state = "COMMITTING"
                     Files.move(file.toPath(), destination.toPath(), StandardCopyOption.ATOMIC_MOVE,
                         StandardCopyOption.REPLACE_EXISTING)
+                    DirectAppUpdate.clearPendingPackage(context, keepSha256 = job.updateSha256)
                     job.committedBytes = destination.length()
                     job.downloadFile = null
                     partial = null

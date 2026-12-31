@@ -242,6 +242,9 @@ func (c Client) attempt(ctx context.Context, p Params, path string, node profile
 	return c.attemptTracked(ctx, p, path, node, edge, ip, nil)
 }
 func (c Client) attemptTracked(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string, diagnostic *TransferDiagnostic) ([]byte, int, int, string) {
+	return c.attemptWithRange(ctx, p, path, node, edge, ip, diagnostic, "")
+}
+func (c Client) attemptWithRange(ctx context.Context, p Params, path string, node profile.Endpoint, edge Edge, ip string, diagnostic *TransferDiagnostic, rangeHeader string) ([]byte, int, int, string) {
 	var stage atomic.Int32
 	httpStatus, received := 0, 0
 	var transportFailure error
@@ -274,6 +277,9 @@ func (c Client) attemptTracked(ctx context.Context, p Params, path string, node 
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Accept-Encoding", "identity")
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
 	if p.publicWritePath() != "" {
 		req.GetBody = nil
 		req.Header.Set("Content-Type", "application/json")
@@ -296,7 +302,9 @@ func (c Client) attemptTracked(ctx context.Context, p Params, path string, node 
 	defer response.Body.Close()
 	status := response.StatusCode
 	httpStatus = status
-	if (p.Operation == "api_health" && status != http.StatusUnauthorized) || (p.Operation != "api_health" && status != http.StatusOK) {
+	statusOK := (p.Operation == "api_health" && status == http.StatusUnauthorized) ||
+		(p.Operation != "api_health" && (status == http.StatusOK || (rangeHeader != "" && status == http.StatusPartialContent)))
+	if !statusOK {
 		stage.Store(stageHTTPStatus)
 		code := "FETCH_HTTP_FAILED"
 		switch {
@@ -333,7 +341,11 @@ func (c Client) attemptTracked(ctx context.Context, p Params, path string, node 
 		limit = 4096
 	}
 	if p.Operation == "server_probe" {
-		limit = ProbeSize
+		if rangeHeader != "" && status == http.StatusPartialContent {
+			limit = ProbeLightSize
+		} else {
+			limit = ProbeSize
+		}
 	}
 	if response.Header.Get("Content-Encoding") != "" && response.Header.Get("Content-Encoding") != "identity" || response.ContentLength > limit {
 		stage.Store(stageResponsePolicy)

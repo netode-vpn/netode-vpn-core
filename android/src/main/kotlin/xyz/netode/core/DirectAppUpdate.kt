@@ -13,7 +13,9 @@ import java.util.zip.ZipFile
 @Suppress("DEPRECATION")
 object DirectAppUpdate {
     private const val MARKER = "xyz.netode.direct_updates"
+    private const val MAX_APK_SIZE = 512L * 1024 * 1024
     private val supportedABIs = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+    private val sha256Pattern = Regex("[0-9a-f]{64}")
 
     fun enabled(context: Context): Boolean = context.packageManager
         .getApplicationInfo(context.packageName, PackageManager.GET_META_DATA).metaData?.getBoolean(MARKER) == true
@@ -27,23 +29,76 @@ object DirectAppUpdate {
             .put("signer_sha256", signers(installed).last())
     }
 
-    internal fun pending(context: Context): File = context.cacheDir.resolve("netode-update/pending.apk")
+    internal fun updateDir(context: Context): File = context.cacheDir.resolve("netode-update")
+
+    internal fun pending(context: Context, sha256: String? = null): File {
+        val clean = sha256?.lowercase()?.takeIf { sha256Pattern.matches(it) }
+        val name = if (clean != null) "pending-$clean.apk" else "pending.apk"
+        return updateDir(context).resolve(name)
+    }
+
+    fun pendingFile(context: Context, artifact: JSONObject): File {
+        val sha256 = artifact.optString("sha256", "").lowercase()
+        check(sha256Pattern.matches(sha256)) { "UPDATE_APK_INVALID" }
+        return pending(context, sha256)
+    }
 
     fun hasPendingPackage(context: Context, artifact: JSONObject): Boolean {
         val size = artifact.optLong("size", 0L)
-        if (size <= 0L) return false
-        val apk = pending(context)
+        val sha256 = artifact.optString("sha256", "").lowercase()
+        if (size <= 0L || !sha256Pattern.matches(sha256)) return false
+        val apk = pending(context, sha256)
         return apk.isFile && apk.length() == size
     }
 
-    fun clearPendingPackage(context: Context) {
-        runCatching { pending(context).delete() }
+    fun clearPendingPackage(context: Context, keepSha256: String? = null) {
+        val keepName = keepSha256?.lowercase()?.takeIf { sha256Pattern.matches(it) }?.let { "pending-$it.apk" }
+        runCatching {
+            val dir = updateDir(context)
+            if (!dir.isDirectory) return@runCatching
+            dir.listFiles()?.forEach { entry ->
+                if (entry.isFile && entry.name != keepName &&
+                    (entry.name.startsWith("pending") && entry.name.endsWith(".apk"))
+                ) {
+                    runCatching { entry.delete() }
+                }
+            }
+        }
+    }
+
+    /**
+     * Full cryptographic and metadata verification of the downloaded APK before opening
+     * Android's native installer via FileProvider. Checks exact size, SHA-256 digest over
+     * the entire file, package ID, versionCode, minSdk, signing lineage, and native ABI libs.
+     */
+    fun verifyPackageAndDigest(context: Context, artifact: JSONObject): File {
+        val size = artifact.optLong("size", -1L)
+        val expectedSha = artifact.optString("sha256", "").lowercase()
+        check(size in 1..MAX_APK_SIZE && sha256Pattern.matches(expectedSha)) { "UPDATE_APK_INVALID" }
+        val apk = pending(context, expectedSha)
+        check(apk.isFile && apk.length() == size) { "UPDATE_APK_INVALID" }
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        apk.inputStream().buffered().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            var remaining = size
+            while (remaining > 0) {
+                val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                check(count > 0) { "UPDATE_APK_INVALID" }
+                digest.update(buffer, 0, count)
+                remaining -= count
+            }
+            check(input.read() == -1 && hex(digest.digest()) == expectedSha) { "UPDATE_APK_INVALID" }
+        }
+
+        verifyPackage(context, artifact)
+        return apk
     }
 
     fun verifyPackage(context: Context, artifact: JSONObject) {
         val target = target(context)
-        val apk = pending(context)
-        check(apk.length() == artifact.getLong("size")) { "UPDATE_APK_INVALID" }
+        val apk = pendingFile(context, artifact)
+        check(apk.isFile && apk.length() == artifact.getLong("size")) { "UPDATE_APK_INVALID" }
         val archive = context.packageManager.getPackageArchiveInfo(apk.absolutePath, signingFlags())
             ?: error("UPDATE_APK_INVALID")
         val abi = artifact.getString("abi")
@@ -69,9 +124,9 @@ object DirectAppUpdate {
     /** Verify the bytes written to the installer, even if the cache file changes after archive inspection. */
     fun copyVerified(context: Context, artifact: JSONObject, output: OutputStream, cancelled: () -> Boolean) {
         val size = artifact.getLong("size")
-        check(size in 1..(512L * 1024 * 1024)) { "UPDATE_APK_INVALID" }
+        check(size in 1..MAX_APK_SIZE) { "UPDATE_APK_INVALID" }
         val digest = MessageDigest.getInstance("SHA-256")
-        pending(context).inputStream().buffered().use { input ->
+        pendingFile(context, artifact).inputStream().buffered().use { input ->
             val buffer = ByteArray(64 * 1024)
             var remaining = size
             while (remaining > 0) {
@@ -91,6 +146,11 @@ object DirectAppUpdate {
 
     internal fun versionCode(info: PackageInfo): Long =
         if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
+
+    fun installedVersionCode(context: Context): Long {
+        val installed = context.packageManager.getPackageInfo(context.packageName, 0)
+        return versionCode(installed)
+    }
 
     private fun signers(info: PackageInfo): List<String> {
         val certs = if (Build.VERSION.SDK_INT >= 28) {

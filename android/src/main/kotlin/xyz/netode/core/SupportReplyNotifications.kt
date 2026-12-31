@@ -25,6 +25,24 @@ internal class SupportReplyNotifications(private val context: Context) {
         preferences.edit().putString(key, update.seen.joinToString(",")).apply()
     }
 
+    fun syncV2(account: String, tickets: JSONArray) {
+        val key = fingerprint("v2:$account")
+        val replies = (0 until tickets.length()).mapNotNull { index ->
+            val ticket = tickets.getJSONObject(index)
+            val lastAdminId = ticket.optString("last_admin_message_id", "0")
+            if (lastAdminId.isNotBlank() && lastAdminId != "0") {
+                fingerprint(ticket.getString("id") + ":" + lastAdminId)
+            } else {
+                null
+            }
+        }
+        val seen = preferences.getString(key, null)?.split(',')?.filter(String::isNotEmpty)
+        val update = supportReplyUpdate(seen, replies)
+        if (seen == update.seen) return
+        if (update.hasNewReply) post()
+        preferences.edit().putString(key, update.seen.joinToString(",")).apply()
+    }
+
     fun clearNotification() {
         context.getSystemService(NotificationManager::class.java).cancel(CHANNEL, NOTIFICATION_ID)
     }

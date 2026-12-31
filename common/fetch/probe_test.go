@@ -210,3 +210,143 @@ func TestProbeServersExcludesColdDialOverheadFromRTT(t *testing.T) {
 		t.Fatalf("expected warm RTT excluding 250ms dial setup, got %d ms", results[0].Milliseconds)
 	}
 }
+
+func TestProbeLightweightRange206ForListMode(t *testing.T) {
+	var sawRange atomic.Bool
+	s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-4095" {
+			sawRange.Store(true)
+			raw := make([]byte, fetch.ProbeLightSize)
+			for i := range raw {
+				raw[i] = byte(i % 251)
+			}
+			w.Header().Set("Content-Range", "bytes 0-4095/131072")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(raw)
+			return
+		}
+		raw := make([]byte, fetch.ProbeSize)
+		for i := range raw {
+			raw[i] = byte(i % 251)
+		}
+		_, _ = w.Write(raw)
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	c := fetch.Client{
+		Roots: roots,
+		Edges: []fetch.Edge{{ID: "edge", ServerName: "api.example", Addresses: []string{"192.0.2.1"}, Pins: []string{pin}}},
+		Nodes: []profile.Endpoint{node()},
+		Dial: func(ctx context.Context, _ profile.Endpoint, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+		},
+	}
+	listResults := c.ProbeServers(context.Background(), false, false)
+	if len(listResults) != 1 || listResults[0].Code != "OK" || !sawRange.Load() {
+		t.Fatalf("expected lightweight 206 Range probe to succeed, got results=%+v sawRange=%v", listResults, sawRange.Load())
+	}
+
+	sawRange.Store(false)
+	connectResults := c.ProbeServers(context.Background(), true, false)
+	if len(connectResults) != 1 || connectResults[0].Code != "OK" || sawRange.Load() {
+		t.Fatalf("expected connect probe to request full 128 KiB without Range, got results=%+v sawRange=%v", connectResults, sawRange.Load())
+	}
+}
+
+func TestProbeParallelConcurrencyAndOrder(t *testing.T) {
+	s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		raw := make([]byte, fetch.ProbeLightSize)
+		for i := range raw {
+			raw[i] = byte(i % 251)
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(raw)
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	nodes := make([]profile.Endpoint, 6)
+	for i := range nodes {
+		n := node()
+		n.ID = "node-" + strconv.Itoa(i)
+		nodes[i] = n
+	}
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	c := fetch.Client{
+		Roots: roots,
+		Edges: []fetch.Edge{{ID: "edge", ServerName: "api.example", Addresses: []string{"192.0.2.1"}, Pins: []string{pin}}},
+		Nodes: nodes,
+		Dial: func(ctx context.Context, _ profile.Endpoint, _ string) (net.Conn, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+			time.Sleep(30 * time.Millisecond)
+			inFlight.Add(-1)
+			return conn, err
+		},
+	}
+	started := time.Now()
+	results := c.ProbeServers(context.Background(), false, false)
+	elapsed := time.Since(started)
+	if len(results) != 6 {
+		t.Fatalf("expected 6 results, got %d", len(results))
+	}
+	for i, r := range results {
+		if r.EndpointID != "node-"+strconv.Itoa(i) || r.Code != "OK" {
+			t.Fatalf("result %d mismatch: %+v", i, r)
+		}
+	}
+	if maxInFlight.Load() > 3 {
+		t.Fatalf("expected concurrency <= 3, saw %d", maxInFlight.Load())
+	}
+	if elapsed >= 700*time.Millisecond {
+		t.Fatalf("expected parallel execution faster than sequential (~900ms), took %v", elapsed)
+	}
+}
+
+func TestProbeFallbackStopsOnFirstWorkingEndpoint(t *testing.T) {
+	s, ca, pin := server(t, "api.example", func(w http.ResponseWriter, r *http.Request) {
+		raw := make([]byte, fetch.ProbeLightSize)
+		for i := range raw {
+			raw[i] = byte(i % 251)
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(raw)
+	})
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	ep1 := node()
+	ep1.ID = "direct-blocked"
+	ep2 := node()
+	ep2.ID = "cascade-ok"
+	ep3 := node()
+	ep3.ID = "unused-third"
+	var dialed []string
+	c := fetch.Client{
+		Roots: roots,
+		Edges: []fetch.Edge{{ID: "edge", ServerName: "api.example", Addresses: []string{"192.0.2.1"}, Pins: []string{pin}}},
+		Nodes: []profile.Endpoint{ep1, ep2, ep3},
+		Dial: func(ctx context.Context, n profile.Endpoint, _ string) (net.Conn, error) {
+			dialed = append(dialed, n.ID)
+			if n.ID == "direct-blocked" {
+				return nil, errors.New("blocked route")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", s.Listener.Addr().String())
+		},
+	}
+	results := c.ProbeServers(context.Background(), false, true)
+	if len(results) != 2 || results[0].Code != "UNAVAILABLE" || results[1].EndpointID != "cascade-ok" || results[1].Code != "OK" {
+		t.Fatalf("expected fallback to second endpoint and stop before third, got %+v", results)
+	}
+	for _, id := range dialed {
+		if id == "unused-third" {
+			t.Fatalf("third endpoint should not have been probed after second succeeded: %v", dialed)
+		}
+	}
+}

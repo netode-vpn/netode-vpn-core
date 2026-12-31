@@ -124,6 +124,16 @@ func newMobileSession(state, request, pinnedRoot, cacheScope, sessionScope, cloc
 			return fetch.ValidateSupportTickets(body, expected.AccountScope, thumb)
 		}
 		switch r.Operation {
+		case "support_v2_list":
+			return fetch.ValidateSupportV2Tickets(body, expected.AccountScope, thumb)
+		case "support_v2_thread", "support_v2_create", "support_v2_reply":
+			return fetch.ValidateSupportV2Thread(body, expected.AccountScope, thumb)
+		case "support_v2_upload_attachment":
+			return fetch.ValidateSupportV2AttachmentUpload(body, expected.AccountScope, thumb)
+		case "support_v2_download_attachment":
+			return fetch.ValidateSupportV2AttachmentBinary(body)
+		}
+		switch r.Operation {
 		case "transactions":
 			return fetch.ValidateTransactions(body, expected.AccountScope, thumb)
 		case "balance_pay":
