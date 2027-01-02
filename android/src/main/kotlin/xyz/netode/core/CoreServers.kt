@@ -41,7 +41,7 @@ internal object CoreServers {
         var checkResults = emptyList<String>()
     }
 
-    private const val MANUAL_COOLDOWN_SEC = 15L
+    private const val MANUAL_COOLDOWN_SEC = 2L
     private const val MAX_ENDPOINTS_PER_HOST = 3
     private const val PROBE_CONCURRENCY = 3
     private val monitor = Any()

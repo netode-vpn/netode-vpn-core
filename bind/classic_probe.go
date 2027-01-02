@@ -6,10 +6,13 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"netode.local/netcore/common/fetch"
@@ -18,14 +21,26 @@ import (
 )
 
 const (
-	classicBatchMaxHosts = 10
-	classicBatchCooldown = 5 * time.Minute
+	classicBatchMaxHosts       = 10
+	classicBatchCooldown       = 2 * time.Second
+	classicBatchMaxConcurrency = 3
+	classicBatchBudget         = 25 * time.Second
+	classicServerTimeout       = 6 * time.Second
+	classicAttemptTimeout      = 5 * time.Second
+	classicPrimaryHostTimeout  = 2500 * time.Millisecond
 )
 
 var (
+	classicProbeHosts = []string{
+		"backup-api.netode.xyz",
+		"backup-api-2.lumensys.vip",
+	}
 	classicBatchCooldownMu  sync.Mutex
 	classicBatchLastByNet   = map[string]time.Time{}
 	ErrClassicBatchCooldown = errors.New("RATE_LIMITED")
+
+	// Overridable in unit tests to verify worker pool, progress, and RTT calculation offline.
+	classicSpecProbeFn = probeSingleClassicSpec
 )
 
 type ClassicProbeSession struct {
@@ -70,11 +85,11 @@ func (s *ClassicProbeSession) Run() string {
 	if !roots.AppendCertsFromPEM([]byte(s.platform.Certificates())) {
 		return "FETCH_TRUST_UNAVAILABLE"
 	}
-	code, _ := probeSingleClassicSpec(ctx, s.ctx, *spec, s.platform, roots)
+	code, _ := classicSpecProbeFn(ctx, s.ctx, *spec, s.platform, roots)
 	return code
 }
 
-// ClassicBatchProbeItem reports one server's result in a sequential batch URL-test.
+// ClassicBatchProbeItem reports one server's result in a batch URL-test.
 type ClassicBatchProbeItem struct {
 	Index   int    `json:"index"`
 	Code    string `json:"code"`
@@ -90,17 +105,18 @@ type ClassicBatchProbeResult struct {
 	Results       []ClassicBatchProbeItem `json:"results"`
 }
 
-// ClassicBatchProbeSession executes a sequential batch URL-test of <= 10 classic servers
-// via Engine.DialOutbound with a 5-minute per-network cooldown.
+// ClassicBatchProbeSession executes a bounded-parallel batch URL-test of <= 10 classic servers
+// via Engine.DialOutbound with a short per-network anti-spam cooldown.
 type ClassicBatchProbeSession struct {
-	mu       sync.Mutex
-	ctx      context.Context
-	cancel   context.CancelFunc
-	ran      bool
-	indices  []int
-	specs    []engine.OutboundSpec
-	netKey   string
-	platform FetchPlatform
+	mu           sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	ran          bool
+	indices      []int
+	specs        []engine.OutboundSpec
+	netKey       string
+	platform     FetchPlatform
+	checkedCount atomic.Int32
 }
 
 // CheckClassicBatchCooldown reports remaining cooldown seconds for the given network signature.
@@ -163,6 +179,11 @@ func (s *ClassicBatchProbeSession) Cancel() {
 	s.cancel()
 }
 
+// CheckedCount returns the live number of completed servers while Run() is executing.
+func (s *ClassicBatchProbeSession) CheckedCount() int32 {
+	return s.checkedCount.Load()
+}
+
 func (s *ClassicBatchProbeSession) Run() ([]byte, error) {
 	s.mu.Lock()
 	if s.ran {
@@ -195,41 +216,78 @@ func (s *ClassicBatchProbeSession) Run() ([]byte, error) {
 		})
 	}
 
+	batchCtx, cancelBatch := context.WithTimeout(s.ctx, classicBatchBudget)
+	defer cancelBatch()
+
+	total := len(s.specs)
+	workers := classicBatchMaxConcurrency
+	if total < workers {
+		workers = total
+	}
+	slots := make([]ClassicBatchProbeItem, total)
+	filled := make([]bool, total)
+	jobs := make(chan int, total)
+	for i := 0; i < total; i++ {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if batchCtx.Err() != nil {
+					return
+				}
+				itemCtx, stop := context.WithTimeout(batchCtx, classicServerTimeout)
+				code, rtt := classicSpecProbeFn(itemCtx, s.ctx, s.specs[i], s.platform, roots)
+				stop()
+				if code == "PROBE_CANCELLED" || s.ctx.Err() != nil {
+					return
+				}
+				quality := "fail"
+				var rttPtr *int
+				if code == "OK" {
+					ms := int(rtt.Milliseconds())
+					if ms < 1 {
+						ms = 1
+					}
+					rttPtr = &ms
+					if ms <= 450 {
+						quality = "fast"
+					} else {
+						quality = "slow"
+					}
+				}
+				slots[i] = ClassicBatchProbeItem{
+					Index:   s.indices[i],
+					Code:    code,
+					RTTMs:   rttPtr,
+					Quality: quality,
+				}
+				filled[i] = true
+				s.checkedCount.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
 	out := ClassicBatchProbeResult{
 		State:      "done",
-		TotalCount: len(s.indices),
-		Results:    make([]ClassicBatchProbeItem, 0, len(s.indices)),
+		TotalCount: total,
+		Results:    make([]ClassicBatchProbeItem, 0, total),
 	}
-	for i, spec := range s.specs {
-		if s.ctx.Err() != nil {
-			out.State = "cancelled"
-			break
-		}
-		itemCtx, stop := context.WithTimeout(s.ctx, 6*time.Second)
-		code, rtt := probeSingleClassicSpec(itemCtx, s.ctx, spec, s.platform, roots)
-		stop()
-		quality := "fail"
-		var rttPtr *int
-		if code == "OK" {
-			ms := int(rtt.Milliseconds())
-			rttPtr = &ms
-			if ms <= 450 {
-				quality = "fast"
-			} else {
-				quality = "slow"
-			}
-		} else if code == "PROBE_CANCELLED" {
-			out.State = "cancelled"
-			break
-		}
-		out.CheckedCount++
-		out.Results = append(out.Results, ClassicBatchProbeItem{
-			Index:   s.indices[i],
-			Code:    code,
-			RTTMs:   rttPtr,
-			Quality: quality,
-		})
+	if s.ctx.Err() != nil {
+		out.State = "cancelled"
 	}
+	for i := 0; i < total; i++ {
+		if filled[i] {
+			out.Results = append(out.Results, slots[i])
+		}
+	}
+	out.CheckedCount = len(out.Results)
 	return json.Marshal(out)
 }
 
@@ -268,13 +326,11 @@ func probeSingleClassicSpec(ctx, rootCtx context.Context, spec engine.OutboundSp
 			validAttempts++
 			attemptSpec := spec
 			attemptSpec.Server = ipStr
-			attemptCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-			started := time.Now()
-			ok := runClassicProbeWithEngine(attemptCtx, eng, attemptSpec, platform, roots)
-			elapsed := time.Since(started)
+			attemptCtx, cancel := context.WithTimeout(ctx, classicAttemptTimeout)
+			ok, rtt := runClassicProbeWithEngine(attemptCtx, eng, attemptSpec, platform, roots)
 			cancel()
 			if ok && rootCtx.Err() == nil {
-				return "OK", elapsed
+				return "OK", rtt
 			}
 		}
 	}
@@ -284,9 +340,29 @@ func probeSingleClassicSpec(ctx, rootCtx context.Context, spec engine.OutboundSp
 	return "SERVER_UNAVAILABLE", 0
 }
 
-func runClassicProbeWithEngine(ctx context.Context, eng engine.Engine, spec engine.OutboundSpec, platform FetchPlatform, roots *x509.CertPool) bool {
-	const host = "backup-api.netode.xyz"
+func runClassicProbeWithEngine(ctx context.Context, eng engine.Engine, spec engine.OutboundSpec, platform FetchPlatform, roots *x509.CertPool) (bool, time.Duration) {
 	hooks := fetchPlatformHooks{platform: platform}
+	for idx, host := range classicProbeHosts {
+		if ctx.Err() != nil {
+			break
+		}
+		hostCtx := ctx
+		var cancel context.CancelFunc
+		if idx < len(classicProbeHosts)-1 {
+			hostCtx, cancel = context.WithTimeout(ctx, classicPrimaryHostTimeout)
+		}
+		ok, rtt := runClassicProbeAgainstHost(hostCtx, eng, spec, host, hooks, roots)
+		if cancel != nil {
+			cancel()
+		}
+		if ok {
+			return true, rtt
+		}
+	}
+	return false, 0
+}
+
+func runClassicProbeAgainstHost(ctx context.Context, eng engine.Engine, spec engine.OutboundSpec, host string, hooks fetchPlatformHooks, roots *x509.CertPool) (bool, time.Duration) {
 	transport := &http.Transport{
 		DisableKeepAlives:      true,
 		MaxResponseHeaderBytes: 16 * 1024,
@@ -299,25 +375,74 @@ func runClassicProbeWithEngine(ctx context.Context, eng engine.Engine, spec engi
 		},
 	}
 	defer transport.CloseIdleConnections()
+	return executeLightProbeRequest(ctx, transport, "https://"+host+fetch.ProbePath)
+}
+
+func executeLightProbeRequest(ctx context.Context, transport http.RoundTripper, targetURL string) (bool, time.Duration) {
 	client := http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+fetch.ProbePath, nil)
+	started := time.Now()
+	var wroteRequest time.Time
+	var firstByteFromWrite time.Duration
+	var firstByteTotal time.Duration
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			if wroteRequest.IsZero() {
+				wroteRequest = time.Now()
+			}
+		},
+		GotFirstResponseByte: func() {
+			now := time.Now()
+			firstByteTotal = now.Sub(started)
+			if !wroteRequest.IsZero() {
+				firstByteFromWrite = now.Sub(wroteRequest)
+			}
+		},
+	})
+	request, err := http.NewRequestWithContext(traceCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return false
+		return false, 0
 	}
 	request.Header.Set("Accept-Encoding", "identity")
+	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", fetch.ProbeLightSize-1))
 	response, err := client.Do(request)
 	if err != nil {
-		return false
+		return false, 0
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.ContentLength > fetch.ProbeSize {
-		return false
+
+	var valid bool
+	switch response.StatusCode {
+	case http.StatusPartialContent:
+		if response.ContentLength > fetch.ProbeLightSize {
+			return false, 0
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, fetch.ProbeLightSize+1))
+		valid = err == nil && fetch.ValidProbePrefix(body, fetch.ProbeLightSize)
+		clear(body)
+	case http.StatusOK:
+		if response.ContentLength > fetch.ProbeSize {
+			return false, 0
+		}
+		body, err := io.ReadAll(io.LimitReader(response.Body, fetch.ProbeSize+1))
+		valid = err == nil && fetch.ValidProbeBody(body)
+		clear(body)
+	default:
+		return false, 0
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, fetch.ProbeSize+1))
-	return err == nil && fetch.ValidProbeBody(body)
+	if !valid {
+		return false, 0
+	}
+	rtt := firstByteFromWrite
+	if rtt <= 0 {
+		rtt = firstByteTotal
+	}
+	if rtt < time.Millisecond {
+		rtt = time.Millisecond
+	}
+	return true, rtt
 }

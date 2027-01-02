@@ -452,6 +452,60 @@ func ParseRequest(raw []byte) (Request, error) {
 			envelope.DecodeStrict(r.Params, &p) != nil || !fetch.ValidSupportInput(p.Subject, p.Message, p.Key) {
 			return r, ErrRequest
 		}
+	case "session_support_v2_list":
+		if envelope.ExactMembers(r.Params) != nil {
+			return r, ErrRequest
+		}
+	case "session_support_v2_thread":
+		var p struct {
+			TicketID string `json:"ticket_id"`
+		}
+		if envelope.ExactMembers(r.Params, "ticket_id") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil || !fetch.ValidSupportTicketID(p.TicketID) {
+			return r, ErrRequest
+		}
+	case "session_support_v2_create":
+		var p struct {
+			Subject       string   `json:"subject"`
+			Message       string   `json:"message"`
+			AttachmentIDs []string `json:"attachment_ids"`
+			Key           string   `json:"idempotency_key"`
+		}
+		if envelope.ExactMembers(r.Params, "subject", "message", "attachment_ids", "idempotency_key") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil || p.AttachmentIDs == nil ||
+			!fetch.ValidSupportV2Create(p.Subject, p.Message, p.AttachmentIDs, p.Key) {
+			return r, ErrRequest
+		}
+	case "session_support_v2_reply":
+		var p struct {
+			TicketID      string   `json:"ticket_id"`
+			Message       string   `json:"message"`
+			AttachmentIDs []string `json:"attachment_ids"`
+			Key           string   `json:"idempotency_key"`
+		}
+		if envelope.ExactMembers(r.Params, "ticket_id", "message", "attachment_ids", "idempotency_key") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil || p.AttachmentIDs == nil ||
+			!fetch.ValidSupportV2Reply(p.TicketID, p.Message, p.AttachmentIDs, p.Key) {
+			return r, ErrRequest
+		}
+	case "session_support_v2_upload_attachment":
+		var p struct {
+			UploadName  string `json:"upload_name"`
+			ContentType string `json:"content_type"`
+		}
+		if envelope.ExactMembers(r.Params, "upload_name", "content_type") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil ||
+			!fetch.ValidSupportUploadName(p.UploadName) || !fetch.ValidSupportMediaContentType(p.ContentType) {
+			return r, ErrRequest
+		}
+	case "session_support_v2_download_attachment":
+		var p struct {
+			AttachmentID string `json:"attachment_id"`
+		}
+		if envelope.ExactMembers(r.Params, "attachment_id") != nil ||
+			envelope.DecodeStrict(r.Params, &p) != nil || !fetch.ValidSupportAttachmentID(p.AttachmentID) {
+			return r, ErrRequest
+		}
 	case "fetch_status", "cancel_fetch", "session_job_status", "cancel_session", "cancel_server_check",
 		"classic_server_status", "cancel_classic_server_check", "subscription_link_take":
 		var p struct {

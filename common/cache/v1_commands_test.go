@@ -217,4 +217,96 @@ func TestV1FrozenCoreApiCommands(t *testing.T) {
 			t.Fatalf("invalid server_check accepted: %s", string(invalid))
 		}
 	}
+
+	// 9. Validate select_netode_profile & probe_active_rtt (v1.0.15).
+	res, err = Apply(state, makeReq(t, "snp1", "select_netode_profile", map[string]any{}), root, scope, sample)
+	if err != nil {
+		t.Fatalf("select_netode_profile failed: %v", err)
+	}
+	state = res.State
+	if res.Response.Data.(map[string]any)["active_profile_id"].(string) != "" {
+		t.Fatalf("expected cleared active_profile_id, got %+v", res.Response.Data)
+	}
+	if _, err := ParseRequest(makeReq(t, "snp-bad", "select_netode_profile", map[string]any{"extra": 1})); err == nil {
+		t.Fatal("expected select_netode_profile with params rejected")
+	}
+	if _, err := ParseRequest(makeReq(t, "rtt1", "probe_active_rtt", map[string]any{})); err != nil {
+		t.Fatalf("probe_active_rtt parse failed: %v", err)
+	}
+	if _, err := ParseRequest(makeReq(t, "rtt-bad", "probe_active_rtt", map[string]any{"host": "x"})); err == nil {
+		t.Fatal("expected probe_active_rtt with params rejected")
+	}
+
+	// 10. Validate all 6 Support v2 IPC commands (v1.0.15).
+	const att1 = "0123456789abcdef0123456789abcdef"
+	const att2 = "fedcba9876543210fedcba9876543210"
+	const att3 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const att4 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	validSupportV2 := [][]byte{
+		makeReq(t, "sv1", "session_support_v2_list", map[string]any{}),
+		makeReq(t, "sv2", "session_support_v2_thread", map[string]any{"ticket_id": "42"}),
+		makeReq(t, "sv3", "session_support_v2_create", map[string]any{
+			"subject": "Connection issue", "message": "Details here", "attachment_ids": []string{}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "sv4", "session_support_v2_create", map[string]any{
+			"subject": "Screenshot only", "message": "", "attachment_ids": []string{att1, att2}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "sv5", "session_support_v2_reply", map[string]any{
+			"ticket_id": "42", "message": "Follow-up", "attachment_ids": []string{att1}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "sv6", "session_support_v2_reply", map[string]any{
+			"ticket_id": "42", "message": "", "attachment_ids": []string{att1}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "sv7", "session_support_v2_upload_attachment", map[string]any{
+			"upload_name": "img_01-screen.jpg", "content_type": "image/jpeg",
+		}),
+		makeReq(t, "sv8", "session_support_v2_upload_attachment", map[string]any{
+			"upload_name": "shot.webp", "content_type": "image/webp",
+		}),
+		makeReq(t, "sv9", "session_support_v2_download_attachment", map[string]any{
+			"attachment_id": att1,
+		}),
+	}
+	for i, raw := range validSupportV2 {
+		if _, err := ParseRequest(raw); err != nil {
+			t.Fatalf("valid support v2 req %d rejected: %s (%v)", i, string(raw), err)
+		}
+	}
+	invalidSupportV2 := [][]byte{
+		makeReq(t, "iv1", "session_support_v2_list", map[string]any{"x": 1}),
+		makeReq(t, "iv2", "session_support_v2_thread", map[string]any{"ticket_id": "0"}),
+		makeReq(t, "iv3", "session_support_v2_thread", map[string]any{"ticket_id": "abc"}),
+		makeReq(t, "iv4", "session_support_v2_create", map[string]any{
+			"subject": "", "message": "hi", "attachment_ids": []string{}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv5", "session_support_v2_create", map[string]any{
+			"subject": "ok", "message": "   ", "attachment_ids": []string{}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv6", "session_support_v2_create", map[string]any{
+			"subject": "ok", "message": "hi", "attachment_ids": nil, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv7", "session_support_v2_create", map[string]any{
+			"subject": "ok", "message": "hi", "attachment_ids": []string{att1, att1}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv8", "session_support_v2_create", map[string]any{
+			"subject": "ok", "message": "hi", "attachment_ids": []string{att1, att2, att3, att4}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv9", "session_support_v2_reply", map[string]any{
+			"ticket_id": "42", "message": "", "attachment_ids": []string{}, "idempotency_key": uuid4,
+		}),
+		makeReq(t, "iv10", "session_support_v2_upload_attachment", map[string]any{
+			"upload_name": "../etc.jpg", "content_type": "image/jpeg",
+		}),
+		makeReq(t, "iv11", "session_support_v2_upload_attachment", map[string]any{
+			"upload_name": "a.gif", "content_type": "image/gif",
+		}),
+		makeReq(t, "iv12", "session_support_v2_download_attachment", map[string]any{
+			"attachment_id": "not-hex-32",
+		}),
+	}
+	for i, raw := range invalidSupportV2 {
+		if _, err := ParseRequest(raw); err == nil {
+			t.Fatalf("invalid support v2 req %d accepted: %s", i, string(raw))
+		}
+	}
 }

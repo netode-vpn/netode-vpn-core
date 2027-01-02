@@ -179,10 +179,15 @@ internal object CoreClassicProbe {
 
     fun batchStatus(id: String): JSONObject = synchronized(lock) {
         val job = currentBatch?.takeIf { it.id == id } ?: error("FETCH_JOB_MISSING")
+        val liveChecked = if (job.state == "running") {
+            runCatching { job.session?.checkedCount() }.getOrNull() ?: job.checkedCount
+        } else {
+            job.checkedCount
+        }
         JSONObject()
             .put("job_id", id)
             .put("state", job.state)
-            .put("checked_count", job.checkedCount)
+            .put("checked_count", liveChecked)
             .put("total_count", job.totalCount)
             .put("retry_after_sec", job.retryAfterSec)
             .put("results", JSONArray(job.results.toString()))

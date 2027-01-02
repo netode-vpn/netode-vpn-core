@@ -35,8 +35,14 @@ internal object CoreClassicImport {
             tag = { MessageDigest.getInstance("SHA-256").digest("netode-classic-subscription-v1".toByteArray()) })
         runCatching {
             val data = readData()
-            val activeId = data.activeProfileId.takeIf { it.isNotEmpty() && data.profiles.has(it) }
-                ?: data.profiles.keys().asSequence().firstOrNull().orEmpty()
+            val explicitActiveId = data.activeProfileId.takeIf { it.isNotEmpty() && data.profiles.has(it) }.orEmpty()
+            val activeId = explicitActiveId.ifEmpty {
+                if (runCatching { CoreRuntime.configured() }.getOrDefault(false)) {
+                    ""
+                } else {
+                    data.profiles.keys().asSequence().firstOrNull().orEmpty()
+                }
+            }
             if (activeId.isNotEmpty() && CoreStatus.activeProfileKind == "none") {
                 val title = data.profiles.optJSONObject(activeId)?.optJSONObject("summary")?.optString("title", "").orEmpty()
                 CoreStatus.activeProfileKind = "classic"
@@ -161,7 +167,75 @@ internal object CoreClassicImport {
         CoreStatus.activeProfileKind = "classic"
         CoreStatus.activeProfileId = profileId
         CoreStatus.activeProfileTitle = record.getJSONObject("summary").optString("title", "")
+        if (CoreStatus.phase != "CONNECTED") {
+            CoreStatus.activeServerName = ""
+            CoreStatus.activeServerCountry = ""
+            CoreStatus.activeProtocol = ""
+            CoreStatus.liveRttMs = -1L
+        }
         JSONObject().put("active_profile_id", profileId)
+    }
+
+    fun clearActive(): JSONObject = write {
+        val data = readData()
+        var dirty = false
+        if (data.activeProfileId.isNotEmpty()) {
+            data.activeProfileId = ""
+            dirty = true
+        }
+        if (data.recoveryDesired && (CoreStatus.phase != "CONNECTED" || !CoreStatus.classicProfileActive)) {
+            data.recoveryDesired = false
+            dirty = true
+        }
+        if (dirty) saveData(data)
+        applyNetodeProfileStatus()
+        JSONObject()
+            .put("active_profile_kind", CoreStatus.activeProfileKind)
+            .put("active_profile_id", CoreStatus.activeProfileId)
+            .put("active_profile_title", CoreStatus.activeProfileTitle)
+    }
+
+    internal fun applyNetodeProfileStatus(
+        guest: Boolean? = null,
+        authenticated: Boolean? = null,
+        configured: Boolean? = null,
+        subId: String? = null,
+    ) {
+        val session = if (guest == null || authenticated == null) runCatching { CoreSession.summary() }.getOrNull() else null
+        val isGuest = guest ?: (session?.optBoolean("guest_active") == true)
+        val isAuth = authenticated ?: (session?.optBoolean("authenticated") == true)
+        val isConfigured = configured ?: runCatching { CoreRuntime.configured() }.getOrDefault(false)
+        val resolvedSubId = subId ?: runCatching {
+            CoreSession.subscriptionSummary(inventory = true)
+                .optJSONObject("snapshot")
+                ?.optString("selected_subscription_id")
+                .orEmpty()
+                .takeUnless { it == "null" }
+                .orEmpty()
+        }.getOrDefault("")
+        when {
+            isGuest -> {
+                CoreStatus.activeProfileKind = "netode_link"
+                CoreStatus.activeProfileId = resolvedSubId
+                CoreStatus.activeProfileTitle = "Netode"
+            }
+            isConfigured || isAuth -> {
+                CoreStatus.activeProfileKind = "account"
+                CoreStatus.activeProfileId = resolvedSubId
+                CoreStatus.activeProfileTitle = "Netode"
+            }
+            else -> {
+                CoreStatus.activeProfileKind = "none"
+                CoreStatus.activeProfileId = ""
+                CoreStatus.activeProfileTitle = ""
+            }
+        }
+        if (CoreStatus.phase != "CONNECTED") {
+            CoreStatus.activeServerName = ""
+            CoreStatus.activeServerCountry = ""
+            CoreStatus.activeProtocol = ""
+            CoreStatus.liveRttMs = -1L
+        }
     }
 
     fun setPreferences(params: JSONObject): JSONObject = write {
@@ -252,22 +326,27 @@ internal object CoreClassicImport {
     fun remove(id: String) = write {
         val data = readData()
         check(data.profiles.remove(id) != null) { "NO_CLASSIC_SUBSCRIPTION" }
-        if (data.activeProfileId == id) {
+        val wasActive = data.activeProfileId == id
+        if (wasActive) {
             data.activeProfileId = data.profiles.keys().asSequence().firstOrNull().orEmpty()
             data.activeServerIndex = 0
             data.recoveryDesired = false
         }
         saveData(data)
-        if (CoreStatus.activeProfileKind == "classic" && CoreStatus.activeProfileId == id) {
+        if (CoreStatus.activeProfileKind == "classic" && (CoreStatus.activeProfileId == id || wasActive)) {
             val nextId = data.activeProfileId
             if (nextId.isNotEmpty() && data.profiles.has(nextId)) {
                 CoreStatus.activeProfileId = nextId
                 CoreStatus.activeProfileTitle = data.profiles.optJSONObject(nextId)
                     ?.optJSONObject("summary")?.optString("title", "").orEmpty()
+                if (CoreStatus.phase != "CONNECTED") {
+                    CoreStatus.activeServerName = ""
+                    CoreStatus.activeServerCountry = ""
+                    CoreStatus.activeProtocol = ""
+                    CoreStatus.liveRttMs = -1L
+                }
             } else {
-                CoreStatus.activeProfileKind = "none"
-                CoreStatus.activeProfileId = ""
-                CoreStatus.activeProfileTitle = ""
+                applyNetodeProfileStatus()
             }
         }
         JSONObject()

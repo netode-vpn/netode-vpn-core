@@ -50,6 +50,7 @@ internal object CoreStatus {
     @Volatile var activeProtocol: String = ""
     @Volatile var activeLanProxyEnabled: Boolean = false
     @Volatile var activeLanProxyPort: Int = 0
+    @Volatile var liveRttMs: Long = -1L
 }
 
 class ControlService : Service() {
@@ -81,6 +82,7 @@ class ControlService : Service() {
                         .toString().toByteArray(Charsets.UTF_8)
                     "stop" -> {
                         CoreServers.cancelAll()
+                        CoreActiveRtt.reset()
                         stopService(Intent(this@ControlService, VpnRecoveryService::class.java))
                         CoreStatus.activeService?.cancelRecovery()
                         try { CoreRuntime.disableRecovery() }
@@ -144,6 +146,7 @@ class ControlService : Service() {
     override fun onDestroy() {
         CoreServers.cancelAll()
         CoreClassicProbe.cancelAll()
+        CoreActiveRtt.cancel()
         CoreFetch.cancelAll()
         CoreSession.cancelAll()
         super.onDestroy()
@@ -197,6 +200,7 @@ class ControlService : Service() {
                                     "set_app_routing", "ack_app_routing_notice", "server_status", "set_server_preferences",
                                     "network_settings_status", "set_network_mtu", "set_network_lan", "set_network_lan_proxy", "set_russian_sites_direct", "set_kill_switch_soft", "apply_network_settings",
                                     "server_check", "cancel_server_check", "status", "start", "stop", "pause", "resume",
+                                    "select_netode_profile", "probe_active_rtt",
                                     "classic_status", "classic_select_active", "classic_preferences", "classic_link_take",
                                     "classic_batch_check", "classic_batch_status", "cancel_classic_batch_check",
                                     "classic_import", "classic_refresh", "classic_rename", "classic_remove", "classic_connect",
@@ -207,6 +211,9 @@ class ControlService : Service() {
                                     "session_balance_pay", "session_balance_topup_link", "session_billing_upgrade",
                                     "session_referral", "referral_status",
                                     "session_account_settings", "session_reset_subscription_link", "session_consultant_chat",
+                                    "session_support_v2_list", "session_support_v2_thread",
+                                    "session_support_v2_create", "session_support_v2_reply",
+                                    "session_support_v2_upload_attachment", "session_support_v2_download_attachment",
                                     "install_trust", "rotate_root", "install_profile", "profile_status", "clear_profile",
                                     "install_bootstrap", "bootstrap_status", "metadata_status", "metadata_refresh",
                                     "metadata_self_test", "maintenance_status", "maintenance_debug_run", "fetch", "fetch_status",
@@ -255,6 +262,7 @@ class ControlService : Service() {
                             .put("active_protocol", CoreStatus.activeProtocol)
                             .put("active_lan_proxy_enabled", connected && CoreStatus.activeLanProxyEnabled)
                             .put("active_lan_proxy_port", if (connected && CoreStatus.activeLanProxyEnabled) CoreStatus.activeLanProxyPort else 0)
+                            .put("live_rtt_ms", if (connected) CoreStatus.liveRttMs else -1L)
                             .put("engine_name", NativeEngineInfo.engineName())
                             .put("engine_capabilities", NativeEngineInfo.engineCapabilitiesJson()),
                     )
@@ -296,6 +304,8 @@ class ControlService : Service() {
                     binder.call("{\"v\":1,\"op\":\"stop\"}".toByteArray())
                     reply.put("code", "ACCEPTED")
                 }
+                "select_netode_profile" -> reply.put("data", CoreClassicImport.clearActive())
+                "probe_active_rtt" -> reply.put("data", CoreActiveRtt.trigger(this))
                 "classic_status" -> reply.put("data", CoreClassicImport.summary())
                 "classic_select_active" -> reply.put(
                     "data",

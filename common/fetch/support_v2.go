@@ -22,14 +22,27 @@ const (
 var (
 	supportTicketIDRe     = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 	supportAttachmentIDRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	supportUploadNameRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,80}$`)
 )
 
-func validSupportTicketID(id string) bool {
+func ValidSupportTicketID(id string) bool {
 	return supportTicketIDRe.MatchString(id)
 }
 
-func validSupportAttachmentID(id string) bool {
+func validSupportTicketID(id string) bool {
+	return ValidSupportTicketID(id)
+}
+
+func ValidSupportAttachmentID(id string) bool {
 	return supportAttachmentIDRe.MatchString(id)
+}
+
+func validSupportAttachmentID(id string) bool {
+	return ValidSupportAttachmentID(id)
+}
+
+func ValidSupportUploadName(name string) bool {
+	return supportUploadNameRe.MatchString(name) && !strings.Contains(name, "..")
 }
 
 func validSupportAttachmentIDs(ids []string) bool {

@@ -230,6 +230,7 @@ class NetodeVpnService : VpnService() {
         stopRecoveryService()
         main.removeCallbacksAndMessages(null)
         trafficMonitor.stop()
+        CoreActiveRtt.reset()
         CoreStatus.savedStartPending = false
         CoreStatus.pauseUntil = result.pauseUntilEpochSec
         CoreStatus.connectStage = ""
@@ -427,6 +428,7 @@ class NetodeVpnService : VpnService() {
             }
             pauseState.cancel()
             cancelPauseAlarm()
+            CoreActiveRtt.reset()
             CoreStatus.pauseUntil = 0L
             VpnNotification.show(this, ConnectionNotificationState.STARTING)
             main.removeCallbacksAndMessages(null)
@@ -487,6 +489,7 @@ class NetodeVpnService : VpnService() {
         stopRecoveryService()
         main.removeCallbacksAndMessages(null)
         trafficMonitor.stop()
+        CoreActiveRtt.reset()
         CoreStatus.pauseUntil = 0L
         CoreStatus.connectStage = ""
         CoreStatus.uplinkBps = 0L
@@ -661,6 +664,7 @@ class NetodeVpnService : VpnService() {
             CoreStatus.activeLanProxyEnabled = result.lanProxyActive
             CoreStatus.activeLanProxyPort = result.lanProxyPort
             CoreStatus.savedStartPending = false
+            CoreActiveRtt.reset()
             CoreStatus.connectedSince = System.currentTimeMillis() / 1000L
             CoreStatus.pauseUntil = 0L
             CoreStatus.connectStage = "CONNECTED"
@@ -711,6 +715,7 @@ class NetodeVpnService : VpnService() {
                 runCatching { adapter.close() }
             }
             if (generation.get() == ticket) {
+                CoreActiveRtt.reset()
                 CoreStatus.savedStartPending = false
                 CoreStatus.connectStage = ""
                 CoreStatus.connectedSince = 0L
@@ -913,6 +918,7 @@ class NetodeVpnService : VpnService() {
                 cloudRulesSnapshot = byteArrayOf()
             }
         }
+        CoreActiveRtt.reset()
         synchronized(CoreStatus) {
             if (CoreStatus.activeService == null || CoreStatus.activeService === this) {
                 CoreStatus.endpointID = null

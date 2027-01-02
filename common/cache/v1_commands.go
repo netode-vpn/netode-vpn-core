@@ -116,7 +116,7 @@ func parseV1FrozenRequest(op string, params json.RawMessage) (handled bool, err 
 		}
 		return true, nil
 
-	case "resume", "expert_settings_status", "telemetry_status", "submit_reachability_summary",
+	case "resume", "select_netode_profile", "probe_active_rtt", "expert_settings_status", "telemetry_status", "submit_reachability_summary",
 		"session_transactions", "transactions_status", "session_referral", "referral_status":
 		if envelope.ExactMembers(params) != nil {
 			return true, ErrRequest
@@ -345,6 +345,10 @@ func applyV1FrozenRequest(s *State, roots map[uint64]trust.Root, current trust.R
 		_ = json.Unmarshal(r.Params, &p)
 		s.ClassicActiveProfileID = p.ID
 		return true, true, map[string]any{"active_profile_id": p.ID}, nil
+
+	case "select_netode_profile":
+		s.ClassicActiveProfileID = ""
+		return true, true, map[string]any{"active_profile_id": ""}, nil
 
 	case "classic_preferences":
 		var p ClassicPreferences
